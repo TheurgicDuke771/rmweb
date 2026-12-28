@@ -6,6 +6,14 @@
 # lets the launcher clean up. It also covers full-screen mode ("qtfb": false), where the launcher
 # itself stops xochitl. --scope execs in place, so AppLoad's X still signals the launcher.
 set -u
+# xochitl opens its display lock without close-on-exec, so every app it starts inherits it. We outlive
+# xochitl (own scope): if it ever crashed, our copy would keep the lock held, each restart would fail
+# with "Failed to initialize SWTCON", and the start limit would end in an emergency reboot. Let go first.
+for f in /proc/$$/fd/*; do
+  case "$(readlink "$f" 2>/dev/null)" in
+    /tmp/epd.lock|/tmp/epframebuffer.lock|/dev/dri/*) eval "exec ${f##*/}>&-" ;;
+  esac
+done
 R="${RMWEB_ROOT:-/home/root/rmweb}"
 if command -v systemd-run >/dev/null 2>&1; then
   exec systemd-run --unit=rmweb-appload --scope --quiet "$R/rmweb"

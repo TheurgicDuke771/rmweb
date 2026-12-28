@@ -108,4 +108,13 @@ LPID=$!; sleep 1; kill -TERM "$LPID" 2>/dev/null; wait "$LPID" 2>/dev/null
 nowant "systemctl"; want "umount /usr/libexec"
 [ -d "$R/.lock" ] && { echo "  FAIL: lock not released after TERM"; fails=$((fails+1)); }
 
+echo "case 13: the AppLoad entry lets go of xochitl's inherited display lock"
+if [ -d /proc/self/fd ] && [ ! -e /tmp/epd.lock ]; then   # needs Linux; never touches a real lock
+  setup; rm -f "$STUBS/systemctl"; : > /tmp/epd.lock; : > "$R/other"
+  make_stub systemd-run 'ls -l /proc/$$/fd >> "'"$STUBLOG"'"'
+  PATH="$STUBS:$PATH" RMWEB_ROOT="$R" sh "$ROOT_REPO/device/appload-entry.sh" 8>/tmp/epd.lock 9>"$R/other"
+  rm -f /tmp/epd.lock
+  nowant "epd.lock"; want "/other"
+else echo "  skipped (no /proc)"; fi
+
 if [ "$fails" = 0 ]; then echo "launcher_test: OK"; else echo "launcher_test: $fails FAIL"; exit 1; fi
