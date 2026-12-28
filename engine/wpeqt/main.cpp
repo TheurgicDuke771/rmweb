@@ -70,6 +70,7 @@
 #include "keyboard.h"  // pure on-screen-keyboard layout + hit-test (unit-tested in tests/keyboard_test.cpp)
 #include "profile.h"   // persistent store: bookmarks / history / settings
 #include "library.h"   // PDF/EPUB download -> xochitl library import (tests/library_test.cpp)
+#include "vault.h"     // saved logins, encrypted under a PIN
 #include "startpage.h" // start-page HTML generator
 #include "fieldprobe.h"// tap-probe result protocol + JS string escaping (tests/fieldprobe_test.cpp)
 #include <ctime>
@@ -397,6 +398,7 @@ static const char *kReaderGlue = R"JS(
 // ---------------------------------------------------------------------------
 class WpeEngine : public QObject {
     Q_OBJECT
+    enum class PinAsk { None, Choose, Repeat, Unlock };
 public:
     WpeEngine(QString url, int w, int h)
         : m_url(std::move(url)), m_w(w), m_h(h),
@@ -431,6 +433,7 @@ Q_SIGNALS:
     void bookmarkedChanged(bool on);               // current page bookmark state changed
     void notice(const QString &text);              // transient toast in the chrome (find results, downloads)
     void ghostClearRequested();                    // settings-page "Clear ghosting now" -> view does a full develop
+    void pinRequested(const QString &prompt);   // -> WpeView::beginPinEntry
     void fieldFocused(const QString &value, bool masked, const QString &suggest); // a text field was tapped -> open the keyboard (suggest = autofill prefill for an empty field, may be empty)
     void tlsStateChanged(int state);                 // 0 = http/none, 1 = https ok, 2 = https with cert errors
     void readProgressChanged(double frac);           // reading position 0..1 of the scrollable page; -1 = hide (page doesn't scroll)
@@ -450,7 +453,7 @@ public Q_SLOTS:
         m_bookmarks = rmweb::loadBookmarks(m_profileDir);
         m_history   = rmweb::loadHistory(m_profileDir);
         m_settings  = rmweb::loadSettings(m_profileDir);
-        m_passwords = rmweb::loadPasswords(m_profileDir);
+        m_vault.setDir(m_profileDir);
         m_scroll    = rmweb::loadScroll(m_profileDir);
         m_tabs      = rmweb::loadTabs(m_profileDir);
         m_zoom = m_settings.zoom;
@@ -682,6 +685,32 @@ public Q_SLOTS:
                         rmweb::saveSettings(self->m_profileDir, self->m_settings);
                         qInfo("[form] autofill memory cleared (settings)");
                         done();
+                    } else if (cmd == "passwords") {
+                        // off -> choose a PIN; locked -> ask for it; unlocked -> lock again.
+                        if (self->m_vault.unlocked()) {
+                            self->m_vault.lock();
+                            self->m_pinDeclined = true;   // locked on purpose: do not ask again on the next login page
+                            Q_EMIT self->notice(QStringLiteral("Saved passwords locked"));
+                            done();
+                        } else {
+                            self->askPin(self->m_vault.exists() ? PinAsk::Unlock : PinAsk::Choose);
+                        }
+                    } else if (cmd == "forget-passwords") {
+                        // Irreversible, so it takes two taps within 8 s.
+                        const gint64 now = g_get_monotonic_time();
+                        if (!self->m_vault.exists()) {
+                            Q_EMIT self->notice(QStringLiteral("No saved passwords"));
+                        } else if (now - self->m_forgetArmedUs > 8 * G_USEC_PER_SEC) {
+                            self->m_forgetArmedUs = now;
+                            Q_EMIT self->notice(QStringLiteral("Tap again to delete all saved passwords"));
+                        } else {
+                            self->m_forgetArmedUs = 0;
+                            const bool ok = self->m_vault.destroy();
+                            qInfo("[vault] deleted ok=%d", ok);
+                            Q_EMIT self->notice(ok ? QStringLiteral("Saved passwords deleted")
+                                                   : QStringLiteral("Could not delete the saved passwords"));
+                            done();
+                        }
                     } else if (cmd == "clear-ghosting") {
                         // Panel maintenance, not a setting: the view (GUI thread) owns m_epd — ask it
                         // for one full-quality develop. Honoured only from our pages (guard above).
@@ -940,7 +969,7 @@ public Q_SLOTS:
     void openSettings() {
         // Marshalled like goHome (reads m_settings, which the worker thread also touches).
         marshalToCtx([this] {
-            const std::string html = rmweb::buildSettingsPage(m_settings);
+            const std::string html = rmweb::buildSettingsPage(m_settings, passwordState());
             const std::string path = m_profileDir + "/settings.html";
             rmweb::detail::atomicWrite(path, html);
             loadUrl(QString::fromStdString("file://" + path));
@@ -1211,19 +1240,104 @@ public Q_SLOTS:
         qInfo("[form] setFieldText -> %s", isPw ? "pw" : !out.empty() ? out.c_str() : (v ? "(non-string)" : "(eval error)"));
         if (v) g_object_unref(v);
         if (!self) return;
-        // A password commit answered "pw\n<sibling-login>" — remember host -> (login, obfuscated
-        // password). m_lastCommitText holds the plaintext of this commit (cleared right after).
-        // Off unless RMWEB_SAVE_PASSWORDS=1: passwords.txt is only obfuscated, not encrypted.
-        if (isPw && !self->m_lastCommitText.empty() && qgetenv("RMWEB_SAVE_PASSWORDS") == "1") {
-            const std::string host = rmweb::hostFromUrl(self->m_curUrl);
-            if (!host.empty()) {   // no host (file://, about:) -> upsert no-ops; don't claim a save
-                rmweb::upsertPassword(self->m_passwords, host, out.substr(3), self->m_lastCommitText);
-                self->queueSave(&self->m_pwSaveSrc, 4);
-                qInfo("[form] password saved for %s", host.c_str());
+        // A password commit answered "pw\n<sibling-login>": keep the login if the vault is open. Never for a
+        // site whose certificate errors the user waved through — that may not be the real site.
+        if (isPw && !self->m_lastCommitText.empty() && self->m_vault.unlocked()
+                && !self->m_tlsBypass.count(rmweb::hostFromUrl(self->m_curUrl))) {
+            const std::string origin = rmweb::originFromUrl(self->m_curUrl);
+            const rmweb::Login *had = self->m_vault.find(origin);
+            const bool same = had && had->pass == self->m_lastCommitText, known = had;
+            if (!same && !origin.empty()) {
+                const bool ok = self->m_vault.put(origin, out.substr(3), self->m_lastCommitText);
+                qInfo("[vault] login %s ok=%d", known ? "updated" : "saved", ok);
+                Q_EMIT self->notice(!ok ? QStringLiteral("Could not save the password")
+                                    : known ? QStringLiteral("Saved password updated") : QStringLiteral("Password saved"));
             }
         }
+        if (!self->m_lastCommitText.empty()) OPENSSL_cleanse(&self->m_lastCommitText[0], self->m_lastCommitText.size());
         self->m_lastCommitText.clear();
     }
+    // --- saved passwords (vault.h) — worker thread only, like every other store -------------------------
+    std::string passwordState() const {
+        return !m_vault.exists() ? "off" : m_vault.unlocked() ? "unlocked" : "locked";
+    }
+    const rmweb::Login *savedLogin() const {
+        if (m_tlsBypass.count(rmweb::hostFromUrl(m_curUrl))) return nullptr;
+        return m_vault.find(rmweb::originFromUrl(m_curUrl));
+    }
+    void askPin(PinAsk what, const QString &problem = QString()) {
+        m_pinAsk = what;
+        const QString ask = what == PinAsk::Choose ? QStringLiteral("Choose a PIN: 6 or more letters or digits")
+                          : what == PinAsk::Repeat ? QStringLiteral("Type the same PIN again")
+                                                   : QStringLiteral("PIN for saved passwords");
+        Q_EMIT pinRequested(problem.isEmpty() ? ask : problem + QStringLiteral(". ") + ask);
+    }
+    // Done with the PIN prompt: back to the login field it interrupted, or refresh the settings page.
+    void pinDone() {
+        m_pinAsk = PinAsk::None;
+        if (m_pinForField) {
+            m_pinForField = false;
+            const rmweb::Login *l = savedLogin();
+            Q_EMIT fieldFocused(QString(), true, l ? QString::fromStdString(l->pass) : QString());
+        } else if (const char *u = m_view ? webkit_web_view_get_uri(m_view) : nullptr;
+                   u && u == "file://" + m_profileDir + "/settings.html") {
+            openSettings();
+        }
+    }
+    void pinCancelled() {
+        marshalToCtx([this] {
+            if (m_pinAsk == PinAsk::None) return;
+            m_pinFirst.clear();
+            if (m_pinForField) m_pinDeclined = true;   // asked once this session: from now on just type passwords
+            pinDone();
+        });
+    }
+    void pinEntered(const QString &text) {
+        marshalToCtx([this, text] {
+            std::string pin = text.toStdString();
+            const PinAsk was = m_pinAsk;
+            if (was == PinAsk::Choose) {
+                if (pin.size() < rmweb::Vault::kMinPin) askPin(PinAsk::Choose, QStringLiteral("Too short"));
+                else { m_pinFirst = pin; askPin(PinAsk::Repeat); }
+            } else if (was == PinAsk::Repeat) {
+                const bool same = pin == m_pinFirst;
+                m_pinFirst.clear();
+                if (!same) askPin(PinAsk::Choose, QStringLiteral("The PINs did not match"));
+                else {
+                    // Logins from before the vault carry no scheme; they were typed on login pages: https.
+                    std::vector<rmweb::Login> old;
+                    for (const auto &e : rmweb::loadPasswords(m_profileDir))
+                        if (std::string pw = rmweb::deobfuscatePassword(e.passObf); !pw.empty())
+                            old.push_back({ "https://" + e.host, e.user, pw });
+                    const size_t moved = old.size();
+                    const bool ok = m_vault.create(pin, std::move(old));
+                    if (ok) rmweb::erasePasswords(m_profileDir);   // only once the encrypted copy is on disk
+                    m_pinDeclined = false;
+                    qInfo("[vault] created ok=%d moved=%zu", ok, moved);
+                    Q_EMIT notice(ok ? QStringLiteral("Passwords will be saved. A forgotten PIN cannot be recovered.")
+                                     : QStringLiteral("Could not create the password store"));
+                    pinDone();
+                }
+            } else if (was == PinAsk::Unlock) {
+                long wait = 0;
+                const gint64 t0 = g_get_monotonic_time();
+                const auto r = m_vault.open(pin, long(time(nullptr)), &wait);
+                qInfo("[vault] open result=%d in %.0f ms", int(r), msSince(t0));
+                if (r == rmweb::Vault::Open::Ok) { m_pinDeclined = false; pinDone(); }
+                else if (r == rmweb::Vault::Open::WrongPin && m_vault.triesLeft() > 0)
+                    askPin(PinAsk::Unlock, QStringLiteral("Wrong PIN, %1 left").arg(m_vault.triesLeft()));
+                else {
+                    Q_EMIT notice(r == rmweb::Vault::Open::Error ? QStringLiteral("Could not read the saved passwords")
+                        : r == rmweb::Vault::Open::Wait ? QStringLiteral("Too many wrong PINs: wait %1 min").arg((wait + 59) / 60)
+                        : QStringLiteral("Wrong PIN. Wait before trying again."));
+                    if (m_pinForField) m_pinDeclined = true;
+                    pinDone();
+                }
+            }
+            if (!pin.empty()) OPENSSL_cleanse(&pin[0], pin.size());
+        });
+    }
+
     // Learn-as-you-type autofill: a committed (Go) non-empty field value whose hint classified as
     // email/user/name is remembered in the settings (debounced write) and offered as a keyboard
     // prefill the next time an EMPTY field of the same kind is tapped. Passwords never classify,
@@ -1431,14 +1545,19 @@ private:
                 const rmweb::FieldKind kind = rmweb::classifyFieldHint(pr.hint, pr.masked);
                 self->m_pendingFieldKind = kind;
                 // Autofill prefill: only for an EMPTY field (never overwrite existing content).
-                // Password fields prefill from the per-host password store; a username field falls
-                // back to the stored login when no learned username exists.
+                // Password fields prefill from the vault (asking for the PIN first, once per session); a
+                // username field falls back to the stored login when no learned username exists.
                 QString suggest;
+                if (pr.masked && pr.value.empty() && self->m_vault.exists() && !self->m_vault.unlocked()
+                        && !self->m_pinDeclined && !rmweb::originFromUrl(self->m_curUrl).empty()) {
+                    self->m_pinForField = true;
+                    self->askPin(PinAsk::Unlock);
+                    break;
+                }
                 if (pr.value.empty()) {
-                    const std::string host = rmweb::hostFromUrl(self->m_curUrl);
-                    const rmweb::PasswordEntry *pw = rmweb::findPassword(self->m_passwords, host);
+                    const rmweb::Login *pw = self->savedLogin();
                     if (pr.masked) {
-                        if (pw) suggest = QString::fromStdString(rmweb::deobfuscatePassword(pw->passObf));
+                        if (pw) suggest = QString::fromStdString(pw->pass);
                     } else if (kind == rmweb::FieldKind::Email) suggest = QString::fromStdString(self->m_settings.autofillEmail);
                     else if (kind == rmweb::FieldKind::User) {
                         suggest = QString::fromStdString(self->m_settings.autofillUser);
@@ -1585,8 +1704,8 @@ private:
     // timeout per store on this context — a repeat inside the window re-arms it. Runs only on the
     // worker thread (like every m_history/m_settings access); flushPendingWrites() covers shutdown.
     static constexpr guint kSaveDebounceMs = 1500;
-    struct SaveMsg { WpeEngine *self; int what; };   // what: 0 = history, 1 = settings, 2 = scroll, 3 = tabs, 4 = passwords
-    static constexpr int kNumStores = 5;
+    struct SaveMsg { WpeEngine *self; int what; };   // what: 0 = history, 1 = settings, 2 = scroll, 3 = tabs
+    static constexpr int kNumStores = 4;
     // what -> the debounce-slot member. ONE mapping used by onSaveTimer and flushPendingWrites, so
     // adding a store touches only this and runSave.
     GSource **saveSlot(int what) {
@@ -1594,8 +1713,7 @@ private:
             case 0: return &m_historySaveSrc;
             case 1: return &m_settingsSaveSrc;
             case 2: return &m_scrollSaveSrc;
-            case 3: return &m_tabsSaveSrc;
-            default: return &m_pwSaveSrc;
+            default: return &m_tabsSaveSrc;
         }
     }
     void queueSave(GSource **slot, int what) {
@@ -1620,8 +1738,7 @@ private:
         if      (what == 0) rmweb::saveHistory(m_profileDir, m_history);
         else if (what == 1) rmweb::saveSettings(m_profileDir, m_settings);
         else if (what == 2) rmweb::saveScroll(m_profileDir, m_scroll);
-        else if (what == 3) rmweb::saveTabs(m_profileDir, m_tabs);
-        else                rmweb::savePasswords(m_profileDir, m_passwords);
+        else                rmweb::saveTabs(m_profileDir, m_tabs);
     }
     // Final flush on worker-loop exit (start()): a write still inside its debounce window would be lost.
     void flushPendingWrites() {
@@ -2309,8 +2426,12 @@ private:
     bool m_userScrolled = false;                    // a page turn happened on this load (suppress restore)
     bool m_lastProbePeek = false;                   // the in-flight tap probe is a long-press peek (no linkMissed)
     rmweb::FieldKind m_pendingFieldKind = rmweb::FieldKind::None;   // kind of the last focused field (autofill learn)
-    std::vector<rmweb::PasswordEntry> m_passwords;  // per-host logins, obfuscated (passwords.txt)
-    GSource *m_pwSaveSrc = nullptr;                 // pending debounced passwords write
+    rmweb::Vault m_vault;                 // saved logins, encrypted under the user's PIN (vault.bin)
+    PinAsk m_pinAsk = PinAsk::None;       // what the open PIN prompt is for
+    std::string m_pinFirst;               // first entry while choosing a PIN
+    bool m_pinForField = false;           // the prompt interrupted a password field: go back to it after
+    bool m_pinDeclined = false;           // Cancel on a login page: do not ask again this session
+    gint64 m_forgetArmedUs = 0;           // first tap on "Delete saved passwords"
     std::string m_lastCommitText;                   // plaintext of the in-flight field commit (pw capture; cleared in onFieldSet)
     std::string m_lastFind;                         // last in-page search term (repeat = search_next)
 };
@@ -2609,6 +2730,7 @@ public:
     // × in the field clears the typed buffer. Go with non-empty text navigates.
     void beginEdit() {
         m_editing = true;
+        m_editPrompt.clear();
         m_editField = false; m_editMasked = false;
         m_chromeWasOff = false;   // the address bar is only reachable with the chrome already on
         g_urlEditing.store(true, std::memory_order_release);
@@ -2623,8 +2745,9 @@ public:
     // (m_chromeWasOff remembers a hidden bar; endEdit restores it).
     // suggest = autofill prefill, used only when the field itself is empty (a learned value the
     // user can edit or accept with Go).
-    void beginFieldEdit(const QString &value, bool masked, const QString &suggest) {
+    void beginFieldEdit(const QString &value, bool masked, const QString &suggest, const QString &prompt = QString()) {
         m_editing = true;
+        m_editPrompt = prompt;
         m_editField = true; m_editMasked = masked;
         m_chromeWasOff = !m_chromeOn;           // remember — endEdit re-hides a summoned bar
         m_chromeOn = true;                      // the keyboard needs the bar (chrome may be hidden)
@@ -2636,8 +2759,11 @@ public:
         m_kbFlush.stop();
         scheduleDirty(editZones(), /*guardTouch=*/false);
     }
+    // PIN entry on the same keyboard; the page never sees the keys. Go -> pinEntered, Cancel -> pinCancelled.
+    void beginPinEntry(const QString &prompt) { beginFieldEdit(QString(), true, QString(), prompt); }
     void endEdit() {
         if (!m_editing) return;
+        m_editPrompt.clear();
         m_kbFlush.stop();
         m_editing = false;
         m_editField = false; m_editMasked = false;
@@ -2690,17 +2816,21 @@ public:
                 scheduleDirty(kbZone(), /*guardTouch=*/false);   // echo field + keys only
                 m_kbFlush.start(kKbFlushMs);
                 return;
-            case rmweb::KeyKind::Cancel:
+            case rmweb::KeyKind::Cancel: {
+                const bool pin = !m_editPrompt.isEmpty();
                 endEdit();                                       // discard typed text; keep m_addr
+                if (pin) Q_EMIT pinCancelled();
                 return;
+            }
             case rmweb::KeyKind::Go: {
                 m_kbFlush.stop();
                 // Field mode commits the RAW buffer (spaces are meaningful in text); URL mode trims.
                 // Empty Go on a URL keeps the old address; empty Go on a field CLEARS it.
                 const QString u = m_editField ? m_editBuf : m_editBuf.trimmed();
-                const bool field = m_editField;
+                const bool field = m_editField, pin = !m_editPrompt.isEmpty();
                 endEdit();
-                if (field) Q_EMIT fieldTextEntered(u);
+                if (pin) Q_EMIT pinEntered(u);
+                else if (field) Q_EMIT fieldTextEntered(u);
                 else if (!u.isEmpty()) Q_EMIT urlEntered(u);
                 return;
             }
@@ -2708,6 +2838,8 @@ public:
     }
 Q_SIGNALS:
     void urlEntered(const QString &url);   // Go pressed with a non-empty buffer -> load it (wired in main())
+    void pinEntered(const QString &pin);
+    void pinCancelled();
     void fieldTextEntered(const QString &text);   // Go in field mode -> commit into the focused page field
 public Q_SLOTS:
     // "Clear ghosting now" (settings page -> engine signal): one manual full-quality develop, on
@@ -3003,7 +3135,8 @@ private:
             if (m_editBuf.isEmpty()) {
                 // Hint shows previous URL (not submitted) so Cancel/empty-Go is obvious.
                 grey = true;
-                addrText = m_editField ? QStringLiteral("type text…")
+                addrText = !m_editPrompt.isEmpty() ? m_editPrompt
+                         : m_editField ? QStringLiteral("type text…")
                          : m_addr.isEmpty() ? QStringLiteral("type URL…") : m_addr;
             } else {
                 // Password fields echo '*' (the real text stays in m_editBuf).
@@ -3189,7 +3322,8 @@ private:
         QString txt; bool grey = false;
         if (m_editBuf.isEmpty()) {
             grey = true;
-            txt = m_editField ? QStringLiteral("type text…")
+            txt = !m_editPrompt.isEmpty() ? m_editPrompt
+                : m_editField ? QStringLiteral("type text…")
                 : m_addr.isEmpty() ? QStringLiteral("type URL…") : m_addr;
         } else {
             txt = (m_editMasked ? QString(m_editBuf.size(), QLatin1Char('*')) : m_editBuf) + QLatin1Char('|');
@@ -3401,6 +3535,7 @@ private:
     bool m_editing = false;             // URL-entry mode: the on-screen keyboard is shown over the page
     bool m_editField = false;           // editing a PAGE form field (vs the address bar URL)
     bool m_chromeWasOff = false;        // chrome visibility before a field edit summoned the bar (endEdit restores it)
+    QString m_editPrompt;               // non-empty = PIN entry; shown in the empty input line
     bool m_editMasked = false;          // the field is a password input -> echo '*'
     QString m_editBuf;                  // the URL currently being typed
     std::vector<rmweb::Key> m_keys;     // keyboard layout, rebuilt on page/Shift change (rebuildKeys)
@@ -3578,7 +3713,9 @@ private:
                 return;
             }
             m_lastTapUs = now;
-            qCDebug(lcEngine, "[touch] %s tap @ %d,%d%s", isPen ? "pen" : "finger", x, y, editing ? " (kb)" : "");
+            // Never log where the keyboard was tapped: the positions spell out PINs and passwords.
+            if (editing) qCDebug(lcEngine, "[touch] keyboard tap");
+            else qCDebug(lcEngine, "[touch] %s tap @ %d,%d", isPen ? "pen" : "finger", x, y);
             Q_EMIT tap(x, y);
             return;
         }
@@ -3945,6 +4082,9 @@ int main(int argc, char **argv) {
         QObject::connect(&engine, &WpeEngine::fieldFocused, view,
                          [view](const QString &v, bool masked, const QString &s){ view->beginFieldEdit(v, masked, s); },
                          Qt::QueuedConnection);
+        QObject::connect(&engine, &WpeEngine::pinRequested, view, &WpeView::beginPinEntry, Qt::QueuedConnection);
+        QObject::connect(view, &WpeView::pinEntered, &app, [&engine](const QString &t){ engine.pinEntered(t); });
+        QObject::connect(view, &WpeView::pinCancelled, &app, [&engine]{ engine.pinCancelled(); });
         QObject::connect(view, &WpeView::fieldTextEntered, &app, [&engine, view](const QString &t){
             view->forceNextContent();   // the DOM edit must paint promptly
             engine.setFieldText(t);

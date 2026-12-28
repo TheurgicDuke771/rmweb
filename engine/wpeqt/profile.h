@@ -238,21 +238,11 @@ inline bool saveTabs(const std::string& dir, const std::vector<Tab>& tabs) {
     return detail::atomicWrite(dir + "/tabs.txt", s);
 }
 
-// --- password store ---------------------------------------------------------
-// One login per host. The password is OBFUSCATED (XOR with a fixed key + hex), not encrypted —
-// it only keeps casual shoulder/ssh readers from seeing plaintext; the profile dir is 0700.
+// --- old password store ------------------------------------------------------
+// Up to 0.9.7 logins sat in passwords.txt, XORed with a fixed key (obfuscation, not encryption). Only
+// reading and erasing remain, to move them into the encrypted vault (vault.h) when a PIN is chosen.
 struct PasswordEntry { std::string host, user, passObf; };
 
-inline std::string obfuscatePassword(const std::string& plain) {
-    static const char key[] = "rmweb-eink-1";
-    static const char *hex = "0123456789abcdef";
-    std::string o; o.reserve(plain.size() * 2);
-    for (size_t i = 0; i < plain.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(plain[i]) ^ static_cast<unsigned char>(key[i % (sizeof key - 1)]);
-        o += hex[c >> 4]; o += hex[c & 15];
-    }
-    return o;
-}
 inline std::string deobfuscatePassword(const std::string& obf) {
     static const char key[] = "rmweb-eink-1";
     auto nib = [](char c) -> int {
@@ -269,17 +259,6 @@ inline std::string deobfuscatePassword(const std::string& obf) {
     }
     return o;
 }
-// Insert or replace the entry for host; keeps the most recent login.
-inline void upsertPassword(std::vector<PasswordEntry>& v, const std::string& host,
-                           const std::string& user, const std::string& plain) {
-    if (host.empty() || plain.empty()) return;
-    for (auto& e : v) if (e.host == host) { e.user = user; e.passObf = obfuscatePassword(plain); return; }
-    v.push_back({host, user, obfuscatePassword(plain)});
-}
-inline const PasswordEntry* findPassword(const std::vector<PasswordEntry>& v, const std::string& host) {
-    for (const auto& e : v) if (e.host == host) return &e;
-    return nullptr;
-}
 inline std::vector<PasswordEntry> loadPasswords(const std::string& dir) {
     std::vector<PasswordEntry> out;
     for (const auto& ln : detail::readLines(dir + "/passwords.txt")) {
@@ -289,9 +268,11 @@ inline std::vector<PasswordEntry> loadPasswords(const std::string& dir) {
     }
     return out;
 }
-inline bool savePasswords(const std::string& dir, const std::vector<PasswordEntry>& v) {
-    std::string s; for (const auto& e : v) s += sanitizeField(e.host) + "\t" + sanitizeField(e.user) + "\t" + e.passObf + "\n";
-    return detail::atomicWrite(dir + "/passwords.txt", s);
+inline void erasePasswords(const std::string& dir) {
+    const std::string p = dir + "/passwords.txt";
+    if (access(p.c_str(), F_OK) != 0) return;
+    if (std::remove(p.c_str()) != 0)
+        std::fprintf(stderr, "[profile] cannot remove %s: %s\n", p.c_str(), std::strerror(errno));
 }
 inline Settings loadSettings(const std::string& dir) {
     Settings s;

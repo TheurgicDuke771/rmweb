@@ -92,16 +92,11 @@ EOF
     ./scripts/run-wpeqt-on-device.sh show "$FORM"
   pull autofill-prefill    # expect: keyboard opens prefilled + "Autofill" toast
 
-  echo "== [6/9] password store: learn, then prefill =="
+  echo "== [6/9] password field, no PIN chosen: filled in, nothing saved =="
   fresh
-  SHOW_SECS=12 RMWEB_DPR=2 RMWEB_SAVE_PASSWORDS=1 RMWEB_DEBUG_FORM="380,750,s3cret!" RMWEB_GRAB_MS=9500 \
+  SHOW_SECS=12 RMWEB_DPR=2 RMWEB_DEBUG_FORM="380,750,s3cret!" RMWEB_GRAB_MS=9500 \
     ./scripts/run-wpeqt-on-device.sh show "$FORM"
-  pull pw-learn
-  hint "$OUT/pw-learn.log" 'password saved for' 'host password stored'
-  fresh
-  SHOW_SECS=8 RMWEB_DPR=2 RMWEB_DEBUG_PROBE="380,750" RMWEB_GRAB_MS=6000 \
-    ./scripts/run-wpeqt-on-device.sh show "$FORM"
-  pull pw-prefill          # expect: keyboard opens prefilled (masked echo)
+  pull pw-field            # expect: bullets in the field, no "Password saved" toast
 
   echo "== [7/9] reading-progress bar (auto page-turns on a long page) =="
   fresh

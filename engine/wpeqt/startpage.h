@@ -58,6 +58,8 @@ namespace icon {
     inline const char* eraser =
         "<path d='M21 21H8a2 2 0 0 1-1.42-.587l-3.994-3.999a2 2 0 0 1 0-2.828l10-10a2 2 0 0 1 2.829 "
         "0l5.999 6a2 2 0 0 1 0 2.828L12.834 21'/><path d='m5.082 11.09 8.828 8.828'/>";
+    inline const char* lock =
+        "<rect width='18' height='11' x='3' y='11' rx='2'/><path d='M7 11V7a5 5 0 0 1 10 0v4'/>";
     inline const char* trash =
         "<path d='M10 11v6'/><path d='M14 11v6'/><path d='M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6'/>"
         "<path d='M3 6h18'/><path d='M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2'/>";
@@ -177,7 +179,7 @@ inline std::string buildStartPage(const std::vector<Bookmark>& bookmarks,
 // our own generated pages — see the decide-policy guard). Current values render into the labels, so
 // the page is regenerated after every change (the handler navigates back here). JS-free, same design
 // language as the start page.
-inline std::string buildSettingsPage(const Settings& s) {
+inline std::string buildSettingsPage(const Settings& s, const std::string& passwords = "off") {
     const char* onoff[] = { "off", "on" };
     std::string ar;
     switch (s.autoRefreshSec) {
@@ -231,6 +233,14 @@ inline std::string buildSettingsPage(const Settings& s) {
     row(icon::maximize, "rmweb:toggle-sitecss", "Fit pages to screen", onoff[s.siteCss ? 1 : 0]);
     row(icon::refreshCw, "rmweb:autorefresh-next", "Site auto-refresh", ar);
     h += "<div class='hint'>Blocks pages reloading themselves while you read.</div>";
+    h += "<h2>Passwords</h2>";
+    row(icon::lock, "rmweb:passwords", "Saved passwords", passwords);
+    h += passwords == "off"
+        ? "<div class='hint'>Off: passwords are never kept. Tap to choose a PIN; logins you type are then "
+          "saved encrypted. Use letters too: a short number is easy to guess if the tablet is copied.</div>"
+        : "<div class='hint'>Encrypted with your PIN, asked once each time you open rmweb. Tap to lock or "
+          "unlock. New logins are saved only while unlocked.</div>";
+    if (passwords != "off") row(icon::trash, "rmweb:forget-passwords", "Delete all saved passwords", "delete");
     h += "<h2>Data</h2>";
     row(icon::eraser, "rmweb:clear-autofill", "Clear remembered form fields", "clear");
     row(icon::trash, "rmweb:clear-history", "Clear recent history", "clear");

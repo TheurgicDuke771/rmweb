@@ -14,6 +14,6 @@ jobs:
       # run-tests.sh drives clang++ (C++ unit tests), bash (shell tests) and shellcheck
       # (lint of the shipped device shell); install the compiler + linter explicitly.
       - name: Install toolchain
-        run: sudo apt-get update && sudo apt-get install -y clang shellcheck
+        run: sudo apt-get update && sudo apt-get install -y clang shellcheck libssl-dev pkg-config
       - name: Run host tests
         run: bash scripts/run-tests.sh

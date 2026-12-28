@@ -81,6 +81,19 @@ running. xochitl is restored on exit, crash, or a caught signal (the launcher tr
 The one exception: SIGKILL (`kill -9`) to the launcher itself cannot be trapped - xochitl then stays
 stopped (screen left black / on the frozen browser frame) until a reboot, which always restores it.
 
+## Saved passwords
+
+Off until you choose a PIN: Settings -> Saved passwords. rmweb then saves the logins you type and fills
+them in on the same site. It asks for the PIN once each time you open it.
+
+- Logins are kept in `vault.bin` in the profile, encrypted with AES-256-GCM under a key derived from the PIN.
+- The PIN needs at least 6 characters. Use letters too: someone who copies the file can try PINs on
+  their own computer, where the limit on wrong tries does not apply.
+- After 5 wrong PINs you have to wait, 60 s at first and up to an hour.
+- A forgotten PIN cannot be recovered. "Delete all saved passwords" lets you start again.
+- Cookies are not covered: `cookies.sqlite`, which keeps you signed in to sites, is not encrypted.
+- A `passwords.txt` from 0.9.7 or earlier is moved into the encrypted file when you choose a PIN, then erased.
+
 ## Home-screen icon (optional, layer B: XOVI + AppLoad)
 
 The icon needs the community extension stack on the device: **XOVI** (LD_PRELOAD hook framework) +
