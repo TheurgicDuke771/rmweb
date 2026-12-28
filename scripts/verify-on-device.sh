@@ -94,7 +94,7 @@ EOF
 
   echo "== [6/9] password store: learn, then prefill =="
   fresh
-  SHOW_SECS=12 RMWEB_DPR=2 RMWEB_DEBUG_FORM="380,750,s3cret!" RMWEB_GRAB_MS=9500 \
+  SHOW_SECS=12 RMWEB_DPR=2 RMWEB_SAVE_PASSWORDS=1 RMWEB_DEBUG_FORM="380,750,s3cret!" RMWEB_GRAB_MS=9500 \
     ./scripts/run-wpeqt-on-device.sh show "$FORM"
   pull pw-learn
   hint "$OUT/pw-learn.log" 'password saved for' 'host password stored'

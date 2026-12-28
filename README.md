@@ -22,7 +22,8 @@ should work: panel geometry is runtime-derived, testers welcome, see issues).
 > in the reMarkable library** (visible after quit), form filling (tap a text field →
 > on-screen keyboard with its current value, password masked; tap toggles checkbox/radio and cycles
 > selects), learn-as-you-type autofill for email/username/name fields (passwords are never
-> learned), a per-host password store (obfuscated - NOT encrypted), styled error pages with Retry,
+> learned), a per-host password store (**off by default**: obfuscated, NOT encrypted - only
+> `RMWEB_SAVE_PASSWORDS=1` turns saving on), styled error pages with Retry,
 > a TLS padlock, a per-host **continue-anyway for certificate errors** (captive portals on
 > hotel/cafe wifi; session-scoped), address-bar search over local bookmarks+history (with a web-search link),
 > long-press link peek, a **B&W fast mode** (grayscale present + the fast mono waveform) and a

@@ -1133,6 +1133,7 @@ public Q_SLOTS:
             const std::string term = q.toStdString();
             const std::string html = rmweb::buildSearchResults(term,
                 rmweb::searchStore(m_bookmarks, term), rmweb::searchStore(m_history, term));
+            m_expectUserNav = true;   // the view already reports about:blank: the auto-refresh guard would block it
             webkit_web_view_load_html(m_view, html.c_str(), "about:blank");
         });
     }
@@ -1194,12 +1195,14 @@ public Q_SLOTS:
         auto *self = static_cast<WpeEngine*>(data);   // nullptr from logFieldState (diagnostic eval)
         std::string out;
         if (v && jsc_value_is_string(v)) { char *c = jsc_value_to_string(v); out = c ? c : ""; g_free(c); }
-        qInfo("[form] setFieldText -> %s", !out.empty() ? out.c_str() : (v ? "(non-string)" : "(eval error)"));
+        const bool isPw = out.rfind("pw\n", 0) == 0;   // its second line is the login name: keep that out of the log
+        qInfo("[form] setFieldText -> %s", isPw ? "pw" : !out.empty() ? out.c_str() : (v ? "(non-string)" : "(eval error)"));
         if (v) g_object_unref(v);
         if (!self) return;
         // A password commit answered "pw\n<sibling-login>" — remember host -> (login, obfuscated
         // password). m_lastCommitText holds the plaintext of this commit (cleared right after).
-        if (out.rfind("pw\n", 0) == 0 && !self->m_lastCommitText.empty()) {
+        // Off unless RMWEB_SAVE_PASSWORDS=1: passwords.txt is only obfuscated, not encrypted.
+        if (isPw && !self->m_lastCommitText.empty() && qgetenv("RMWEB_SAVE_PASSWORDS") == "1") {
             const std::string host = rmweb::hostFromUrl(self->m_curUrl);
             if (!host.empty()) {   // no host (file://, about:) -> upsert no-ops; don't claim a save
                 rmweb::upsertPassword(self->m_passwords, host, out.substr(3), self->m_lastCommitText);
