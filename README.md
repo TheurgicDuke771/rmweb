@@ -28,7 +28,7 @@ should work: panel geometry is runtime-derived, testers welcome, see issues).
 > a TLS padlock, a per-host **continue-anyway for certificate errors** (captive portals on
 > hotel/cafe wifi; session-scoped), address-bar search over local bookmarks+history (with a web-search link),
 > long-press link peek, a **B&W fast mode** (grayscale present + the fast mono waveform) and a
-> **mobile/desktop UA toggle** (both in Settings), a **settle flash** (one full-quality panel develop
+> **mobile/desktop UA toggle** (both in Settings), **faster page scripts** (JavaScript baseline JIT, on by default, switchable in Settings), a **settle flash** (one full-quality panel develop
 > once the page goes quiet - deep black instead of washed-out ACeP grey) and a **text boost** contrast
 > toggle (Settings; default on), a KOReader-style reading-progress bar, a coherent **Lucide icon set** drawn
 > as vectors (crisp on e-ink, font-independent), a home-screen icon in the stock launcher (XOVI +

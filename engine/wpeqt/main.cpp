@@ -535,6 +535,16 @@ public Q_SLOTS:
         m_bookmarks = rmweb::loadBookmarks(m_profileDir);
         m_history   = rmweb::loadHistory(m_profileDir);
         m_settings  = rmweb::loadSettings(m_profileDir);
+        // Page scripts: baseline JIT ("Faster page scripts") or interpreter. JavaScriptCore reads these when a
+        // process starts, so set them before WebKit spawns any. The optimizing tiers abort on this CPU; polling
+        // traps are what makes baseline stable. RMWEB_JIT / RMWEB_JSC_OPTS (rmweb-env.sh) win when set.
+        if (qEnvironmentVariableIsEmpty("RMWEB_JIT") && qEnvironmentVariableIsEmpty("RMWEB_JSC_OPTS")) {
+            m_fastJsOn = m_settings.fastJs;
+            for (const char *o : { "JSC_useJIT", "JSC_useBaselineJIT", "JSC_usePollingTraps" })
+                g_setenv(o, m_fastJsOn ? "1" : "0", TRUE);
+            for (const char *o : { "JSC_useDFGJIT", "JSC_useFTLJIT" }) g_setenv(o, "0", TRUE);
+        }
+        qInfo("[js] fast scripts %s", m_fastJsOn ? "on" : "off");
         m_vault.setDir(m_profileDir);
         m_readeck = rmweb::loadReadeck(m_profileDir);
         emitReadeck();
@@ -754,6 +764,11 @@ public Q_SLOTS:
                         done();
                     } else if (cmd == "toggle-settleflash") {
                         self->toggleSettleFlashSetting();
+                        done();
+                    } else if (cmd == "toggle-fastjs") {
+                        self->m_settings.fastJs = !self->m_settings.fastJs;
+                        rmweb::saveSettings(self->m_profileDir, self->m_settings);
+                        Q_EMIT self->notice(QStringLiteral("Applies the next time rmweb opens"));
                         done();
                     } else if (cmd == "toggle-block") {
                         self->toggleBlockSetting();
@@ -987,7 +1002,7 @@ public Q_SLOTS:
         // (unfiltered) so the page works.
         if (m_settings.block && qgetenv("RMWEB_BLOCK") != "0") {
             WebKitUserContentFilterStore *store = webkit_user_content_filter_store_new("/home/root/rmweb/cfstore");
-            GBytes *src = g_bytes_new_static(kBlockRules, strlen(kBlockRules));
+            GBytes *src = blockRules();
             webkit_user_content_filter_store_save(store, "rmweb-block", src, m_cancel, &WpeEngine::onFilterSaved, this);
             g_bytes_unref(src);
         } else {
@@ -1127,9 +1142,16 @@ public Q_SLOTS:
     }
     // First enable of blocking at runtime (startup had it off): same store-save compile as startup,
     // but the callback only adopts the filter — it must NOT kick a fresh initial load.
+    // The content-filter JSON. DIAG: RMWEB_BLOCK_RULES=<file> replaces it (to see what a slow site's scripts cost).
+    static GBytes *blockRules() {
+        gchar *txt = nullptr; gsize n = 0;
+        if (const char *f = getenv("RMWEB_BLOCK_RULES"); f && *f && g_file_get_contents(f, &txt, &n, nullptr))
+            return g_bytes_new_take(txt, n);
+        return g_bytes_new_static(kBlockRules, strlen(kBlockRules));
+    }
     void compileBlockFilter() {
         WebKitUserContentFilterStore *store = webkit_user_content_filter_store_new("/home/root/rmweb/cfstore");
-        GBytes *src = g_bytes_new_static(kBlockRules, strlen(kBlockRules));
+        GBytes *src = blockRules();
         webkit_user_content_filter_store_save(store, "rmweb-block", src, m_cancel,
                                               &WpeEngine::onFilterToggleSaved, this);
         g_bytes_unref(src);
@@ -2199,6 +2221,7 @@ private:
     // Tell the page's kStillGifs script which images are GIFs, whatever their address looks like.
     static void onResource(WebKitWebView *, WebKitWebResource *res, WebKitURIRequest *, gpointer data) {
         auto *engine = static_cast<WpeEngine*>(data);
+        qCDebug(lcEngine, "[file] %s", webkit_web_resource_get_uri(res));
         Q_EMIT engine->loadFilesChanged(engine->m_filesDone, ++engine->m_filesTotal);
         g_object_set_data(G_OBJECT(res), "rmweb-load", GUINT_TO_POINTER(engine->m_filesGen));
         // "finished" comes for failed files too.
@@ -2464,6 +2487,13 @@ private:
         qWarning("[crash] WebProcess terminated (reason=%d, Phase2-hardened recovery), attempts=%d", reason, self->m_reloadAttempts);
         self->restoreTlsPolicy("terminated");   // the network session outlives the crashed WebProcess
         self->m_tlsContinueKick = false;        // the crashed load will never FINISHED — disarm the kick
+        // A crash with the JIT on: the replacement process (and any later one of this run) interprets.
+        if (self->m_fastJsOn && reason != WEBKIT_WEB_PROCESS_TERMINATED_BY_API) {
+            self->m_fastJsOn = false;
+            g_setenv("JSC_useJIT", "0", TRUE);
+            qWarning("[js] fast scripts off until rmweb restarts");
+            Q_EMIT self->notice(QStringLiteral("Page crashed. Reloading in safe mode"));
+        }
         // hardened: exponential backoff + diagnostic log (avoids tight loops on repeated crashes)
         if (self->m_reloadAttempts < 3) {
             self->m_reloadAttempts++;
@@ -2649,6 +2679,7 @@ private:
     int m_lastNonWhite = 9999; // non-white grid samples in the latest frame (low => ~blank => render failed)
     bool m_renderFailedState = false; // currently flagged blank (so a later content frame can auto-clear it)
     int m_reloadAttempts = 0; // WebProcess-crash auto-reload budget (reset on a successful load)
+    bool m_fastJsOn = false;         // this run's page processes use the baseline JIT
     unsigned m_filesGen = 1;         // which load a file belongs to; late files of the last page don't count
     int m_filesDone = 0, m_filesTotal = 0;
     bool m_loadInProgress = false;   // LOAD_STARTED..FINISHED/failed — the blank-check re-arms while true

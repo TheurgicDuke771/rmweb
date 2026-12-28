@@ -232,6 +232,9 @@ inline std::string buildSettingsPage(const Settings& s, const std::string& passw
     row(icon::zap, "rmweb:clear-ghosting", "Clear ghosting now", "run");
     h += "<h2>Sites</h2>";
     row(icon::smartphone, "rmweb:toggle-ua", "Site version", s.ua == "mobile" ? "mobile (lighter)" : "desktop");
+    row(icon::zap, "rmweb:toggle-fastjs", "Faster page scripts", onoff[s.fastJs ? 1 : 0]);
+    h += "<div class='hint'>Heavy sites become usable sooner, for more memory. Changes apply the next "
+         "time rmweb opens. Turn off if pages break or go blank.</div>";
     row(icon::shield, "rmweb:toggle-block", "Ad &amp; tracker blocking", onoff[s.block ? 1 : 0]);
     h += "<div class='hint'>Blocking off renders heavy sites fully, but slowly.</div>";
     row(icon::maximize, "rmweb:toggle-sitecss", "Fit pages to screen", onoff[s.siteCss ? 1 : 0]);
