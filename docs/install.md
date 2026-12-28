@@ -72,7 +72,8 @@ ssh root@10.11.99.1 '/home/root/rmweb/install.sh'
 
 **From the icon**, rmweb opens as an AppLoad window, like KOReader: xochitl keeps running, finger and pen
 both work, and quitting (⏻ twice, or AppLoad's own X) just closes the window. PDF/EPUB downloads show up
-in the library after xochitl's next start.
+in the library after xochitl's next start, or right away with the optional
+[rm-librarian](https://github.com/rmitchellscott/rm-librarian) XOVI extension (it needs xovi-message-broker).
 
 **From the shell**, the browser takes over the screen (xochitl is stopped), finger only. Tap the **⏻** button at the right of the toolbar
 to quit - xochitl (your normal reMarkable UI) comes back automatically, WITH XOVI/AppLoad if they were

@@ -243,11 +243,13 @@ static const char *kMobileUA =
 // narrow e-ink viewport, so nothing forces a horizontal scroll. User-level !important beats the site's author
 // rules. (Reader mode is the fuller answer for article layout.) Also the e-ink calm-down kit: CSS animations,
 // transitions and smooth scrolling only smear the panel and burn render cycles for zero gain — kill them.
+// overflow-x must be `clip`, on body only: `hidden` on html and body made body a scroller of its own, so
+// page turns did nothing on sites with a fixed-height body (nytimes.com, newyorker.com).
 // Toggle off with RMWEB_SITECSS=0 or the settings page.
 static const char *kSiteCss =
     "img,video,iframe,table,pre,figure,canvas{max-width:100%!important}"
     "img,video{height:auto!important}"
-    "html,body{overflow-x:hidden!important}"
+    "body{overflow-x:clip!important}"
     "*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;"
     "transition-duration:0s!important;transition-delay:0s!important;scroll-behavior:auto!important}";
 
@@ -1721,10 +1723,13 @@ private:
                     if (!rmweb::importDocument(xo, destPath, name, &ierr, docExt)) {
                         qWarning("[library] import failed for %s: %s", destPath.c_str(), ierr.c_str());
                     } else {
-                        qInfo("[library] imported %s", destPath.c_str());
+                        // Window mode: xochitl keeps running, so ask it to list the new document now.
+                        const bool listed = !g_qtfb || rmweb::rescanLibrary();
+                        qInfo("[library] imported %s (%s)", destPath.c_str(),
+                              listed ? "listed" : "listed after the next restart");
                         auto *msg = new std::pair<WpeEngine*, std::string>(
-                            self, (g_qtfb ? "Saved. In your library after the next restart: "
-                                          : "Added to your library: ") + name);
+                            self, (listed ? "Added to your library: "
+                                          : "Saved. In your library after the next restart: ") + name);
                         g_main_context_invoke_full(ctx, G_PRIORITY_DEFAULT,
                             [](gpointer p) -> gboolean {
                                 auto *m = static_cast<std::pair<WpeEngine*, std::string>*>(p);
@@ -3486,7 +3491,9 @@ private:
         case Gesture::SwipeDown:
             if (editing) return;                                         // ignore page swipes over keyboard
             if (m_lastSwipeUs && now - m_lastSwipeUs < 800000) return;   // <=1 turn / 0.8 s
-            if (!isPen && touchGuarded()) { qCDebug(lcEngine, "[touch] dropped (refresh guard)"); return; }
+            // Not in an AppLoad window: a page that keeps repainting (an animated banner) would hold the
+            // guard shut, and xochitl delivers the touches there. Taps stay guarded: noise looks like taps.
+            if (!isPen && !g_qtfb && touchGuarded()) { qCDebug(lcEngine, "[touch] dropped (refresh guard)"); return; }
             m_lastSwipeUs = now;
             if (dy < 0) { qCDebug(lcEngine, "[touch] swipe up -> next");   Q_EMIT swipe(+1); }
             else        { qCDebug(lcEngine, "[touch] swipe down -> prev"); Q_EMIT swipe(-1); }
