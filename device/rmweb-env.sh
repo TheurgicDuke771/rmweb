@@ -8,7 +8,9 @@ export LIBGL_DRIVERS_PATH="$R/lib/dri"
 export WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
 export WEBKIT_INJECTED_BUNDLE_PATH="$R/lib/wpe-webkit-2.0/injected-bundle"
 export WEBKIT_SKIA_ENABLE_CPU_RENDERING=1
-export WEBKIT_SKIA_CPU_PAINTING_THREADS="${RMWEB_SKIA_THREADS:-0}"  # 0=main-thread (safe); >0 for perf (tuned)
+# Paint on 3 of the 4 cores. 0 = main thread only: slower page turns, and it cuts the tops off text lines
+# where drawing tiles meet. (0 dodged a crash in early 2.48 threaded painting, fixed upstream by 2.48.3.)
+export WEBKIT_SKIA_CPU_PAINTING_THREADS="${RMWEB_SKIA_THREADS:-3}"
 export WEBKIT_DISABLE_ASYNC_SCROLLING=1
 export WEBKIT_FORCE_VBLANK_TIMER="${WEBKIT_FORCE_VBLANK_TIMER:-1}"  # stabilizes frame cadence on e-ink
 export GIO_EXTRA_MODULES="$R/lib/gio/modules"          # glib-networking OpenSSL TLS backend -> https:// works

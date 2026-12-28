@@ -197,6 +197,18 @@ static bool qtfbConnect(const char *key) {
     qInfo("[qtfb] AppLoad window %dx%d", w, h);
     return true;
 }
+// Hand the window's 14 MB back before leaving: AppLoad (checked up to v0.6.0) never closes the buffer's
+// file descriptor, so every closed window would stay in RAM until xochitl restarts. Hang up first, so
+// AppLoad stops showing the buffer, then punch a hole in it. Never truncate: a late read by xochitl
+// would then SIGBUS and take the whole interface down; a hole just reads as zeros.
+static void qtfbRelease() {
+    if (!g_qtfb) return;
+    signal(SIGTERM, SIG_IGN);   // the input thread answers the hang-up with a TERM: it must not cut this short
+    shutdown(g_qtfb->sock, SHUT_RDWR);
+    usleep(200 * 1000);
+    if (madvise(const_cast<uchar*>(g_qtfb->img.constBits()), size_t(g_qtfb->img.sizeInBytes()), MADV_REMOVE) != 0)
+        qWarning("[qtfb] could not release the window buffer: %s", strerror(errno));
+}
 static volatile sig_atomic_t g_termRequested = 0;  // SIGTERM latched (termHandler -> GUI poll timer)
 static volatile sig_atomic_t g_termDraining = 0;   // the clean exit is underway (poll re-entry guard:
                                                    // drainForExit runs on the GUI thread and can be
@@ -4008,6 +4020,7 @@ int main(int argc, char **argv) {
                         qInfo("[exit] power — draining panel, flushing profile, leaving");
                         view->drainForExit();
                         engine.flushSync();
+                        qtfbRelease();
                         std::_Exit(0);
                     case WpeView::None:    break;             // tap not on the bar
                     default:              break;
@@ -4065,6 +4078,7 @@ int main(int argc, char **argv) {
               qInfo("[exit] SIGTERM — draining panel, flushing profile, leaving");
               view->drainForExit();   // sets g_termDraining — a re-dispatched poll must not recurse
               engine.flushSync();
+              qtfbRelease();
               std::_Exit(0);
           });
           termPoll->start(100); }
