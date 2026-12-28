@@ -60,6 +60,9 @@ namespace icon {
         "0l5.999 6a2 2 0 0 1 0 2.828L12.834 21'/><path d='m5.082 11.09 8.828 8.828'/>";
     inline const char* lock =
         "<rect width='18' height='11' x='3' y='11' rx='2'/><path d='M7 11V7a5 5 0 0 1 10 0v4'/>";
+    inline const char* archive =
+        "<rect width='20' height='5' x='2' y='3' rx='1'/><path d='M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8'/>"
+        "<path d='M10 12h4'/>";
     inline const char* trash =
         "<path d='M10 11v6'/><path d='M14 11v6'/><path d='M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6'/>"
         "<path d='M3 6h18'/><path d='M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2'/>";
@@ -179,7 +182,8 @@ inline std::string buildStartPage(const std::vector<Bookmark>& bookmarks,
 // our own generated pages — see the decide-policy guard). Current values render into the labels, so
 // the page is regenerated after every change (the handler navigates back here). JS-free, same design
 // language as the start page.
-inline std::string buildSettingsPage(const Settings& s, const std::string& passwords = "off") {
+inline std::string buildSettingsPage(const Settings& s, const std::string& passwords = "off",
+                                     const std::string& readeck = "") {   // readeck = connected server, "" = none
     const char* onoff[] = { "off", "on" };
     std::string ar;
     switch (s.autoRefreshSec) {
@@ -241,6 +245,12 @@ inline std::string buildSettingsPage(const Settings& s, const std::string& passw
         : "<div class='hint'>Encrypted with your PIN, asked once each time you open rmweb. Tap to lock or "
           "unlock. New logins are saved only while unlocked.</div>";
     if (passwords != "off") row(icon::trash, "rmweb:forget-passwords", "Delete all saved passwords", "delete");
+    h += "<h2>Readeck</h2>";
+    row(icon::archive, "rmweb:readeck", "Save pages to Readeck", readeck.empty() ? "connect" : "disconnect");
+    h += readeck.empty()
+        ? "<div class='hint'>Adds a toolbar button that saves the page as you see it, also when you are signed in "
+          "to the site. You approve rmweb once on your own Readeck server.</div>"
+        : "<div class='hint'>Connected to " + htmlEscape(readeck) + ". Use the box button in the toolbar.</div>";
     h += "<h2>Data</h2>";
     row(icon::eraser, "rmweb:clear-autofill", "Clear remembered form fields", "clear");
     row(icon::trash, "rmweb:clear-history", "Clear recent history", "clear");

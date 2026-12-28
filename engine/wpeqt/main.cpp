@@ -26,12 +26,16 @@
 #include <QPolygonF>
 #include <QElapsedTimer>
 #include <QDir>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QJsonArray>
 #include <cmath>
 
 #include <wpe/webkit.h>
 #include <wpe/wpe-platform.h>
 #include <wpe/headless/wpe-headless.h>
 #include <jsc/jsc.h>
+#include <libsoup/soup.h>
 #include <glib.h>
 
 #include <linux/input.h>
@@ -71,6 +75,7 @@
 #include "profile.h"   // persistent store: bookmarks / history / settings
 #include "library.h"   // PDF/EPUB download -> xochitl library import (tests/library_test.cpp)
 #include "vault.h"     // saved logins, encrypted under a PIN
+#include "readeck.h"   // saving pages to a Readeck server
 #include "startpage.h" // start-page HTML generator
 #include "fieldprobe.h"// tap-probe result protocol + JS string escaping (tests/fieldprobe_test.cpp)
 #include <ctime>
@@ -266,6 +271,7 @@ static const char *kSiteCss =
     "img,video{height:auto!important}"
     "body{overflow-x:clip!important}"
     "::-webkit-scrollbar{display:none!important}"
+    "*{caret-color:transparent!important}"   // typing happens in rmweb's own field; a blinking caret redraws the panel
     "*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;"
     "transition-duration:0s!important;transition-delay:0s!important;scroll-behavior:auto!important}";
 
@@ -372,6 +378,25 @@ static const char *kReaderCssDark =
     "#rmweb-reader hr{border:none;border-top:1px solid #444;margin:1.2em 0}"
     "#rmweb-reader table{max-width:100%;border-collapse:collapse}";
 // Glue: assumes Readability (injected before it) is in scope; returns 'ok' / 'noarticle' / 'error:...'.
+// The page as it stands in the browser, for Readeck: what the user sees while signed in, not what the server
+// would fetch. Pictures keep the address that was really loaded (lazy ones the address they would load); scripts,
+// styles and rmweb's own additions are left out. An expression: a function returning the HTML.
+static const char *kPageCopy = R"JS((function(){
+  var d=document.documentElement.cloneNode(true);
+  d.querySelectorAll('canvas[data-rmweb-still],#__r').forEach(function(x){x.remove();});
+  var live=document.images;
+  d.querySelectorAll('img').forEach(function(c,n){
+    var i=live[n]; if(!i) return;
+    var u=i.currentSrc||i.src;
+    if(!u||/^data:/i.test(u)) u=i.getAttribute('data-src')||u;
+    if(u) c.setAttribute('src',u);
+    c.removeAttribute('loading'); c.style.removeProperty('visibility');
+  });
+  d.querySelectorAll('script:not([type="application/ld+json"]),style,link[rel~="stylesheet"],template')
+    .forEach(function(x){x.remove();});
+  return '<!DOCTYPE html>'+d.outerHTML;
+}))JS";
+
 static const char *kReaderGlue = R"JS(
 (function(){
   try{
@@ -385,6 +410,7 @@ static const char *kReaderGlue = R"JS(
     var h='<div id="rmweb-reader"><h1 class="rmweb-title">'+esc(art.title||document.title)+'</h1>';
     if(art.byline) h+='<p class="rmweb-byline">'+esc(art.byline)+'</p>';
     h+='<div class="rmweb-content">'+art.content+'</div></div>';
+    window.__rmwebPage=__COPY__();   // "Save to Readeck" sends the original page, not this view
     document.documentElement.innerHTML='<head><meta charset="utf-8"><style>'+css+'</style></head><body>'+h+'</body>';
     document.documentElement.setAttribute('data-rmweb-reader','1');
     window.scrollTo(0,0);
@@ -398,7 +424,8 @@ static const char *kReaderGlue = R"JS(
 // ---------------------------------------------------------------------------
 class WpeEngine : public QObject {
     Q_OBJECT
-    enum class PinAsk { None, Choose, Repeat, Unlock };
+    using Reply = std::function<void(int status, const QJsonObject &reply)>;
+    enum class PinAsk { None, Choose, Repeat, Unlock, ReadeckServer };   // ReadeckServer: an address, not a PIN
 public:
     WpeEngine(QString url, int w, int h)
         : m_url(std::move(url)), m_w(w), m_h(h),
@@ -433,7 +460,8 @@ Q_SIGNALS:
     void bookmarkedChanged(bool on);               // current page bookmark state changed
     void notice(const QString &text);              // transient toast in the chrome (find results, downloads)
     void ghostClearRequested();                    // settings-page "Clear ghosting now" -> view does a full develop
-    void pinRequested(const QString &prompt);   // -> WpeView::beginPinEntry
+    void pinRequested(const QString &prompt, bool masked, const QString &value);   // -> WpeView::beginPromptEntry
+    void readeckChanged(bool connected, bool saved);   // toolbar button: shown at all / this page is already saved
     void fieldFocused(const QString &value, bool masked, const QString &suggest); // a text field was tapped -> open the keyboard (suggest = autofill prefill for an empty field, may be empty)
     void tlsStateChanged(int state);                 // 0 = http/none, 1 = https ok, 2 = https with cert errors
     void readProgressChanged(double frac);           // reading position 0..1 of the scrollable page; -1 = hide (page doesn't scroll)
@@ -454,6 +482,8 @@ public Q_SLOTS:
         m_history   = rmweb::loadHistory(m_profileDir);
         m_settings  = rmweb::loadSettings(m_profileDir);
         m_vault.setDir(m_profileDir);
+        m_readeck = rmweb::loadReadeck(m_profileDir);
+        emitReadeck();
         m_scroll    = rmweb::loadScroll(m_profileDir);
         m_tabs      = rmweb::loadTabs(m_profileDir);
         m_zoom = m_settings.zoom;
@@ -711,6 +741,8 @@ public Q_SLOTS:
                                                    : QStringLiteral("Could not delete the saved passwords"));
                             done();
                         }
+                    } else if (cmd == "readeck") {
+                        self->readeckSetting();
                     } else if (cmd == "clear-ghosting") {
                         // Panel maintenance, not a setting: the view (GUI thread) owns m_epd — ask it
                         // for one full-quality develop. Honoured only from our pages (guard above).
@@ -969,7 +1001,8 @@ public Q_SLOTS:
     void openSettings() {
         // Marshalled like goHome (reads m_settings, which the worker thread also touches).
         marshalToCtx([this] {
-            const std::string html = rmweb::buildSettingsPage(m_settings, passwordState());
+            const std::string html = rmweb::buildSettingsPage(m_settings, passwordState(),
+                                                              m_readeck.connected() ? m_readeck.server : "");
             const std::string path = m_profileDir + "/settings.html";
             rmweb::detail::atomicWrite(path, html);
             loadUrl(QString::fromStdString("file://" + path));
@@ -1257,6 +1290,172 @@ public Q_SLOTS:
         if (!self->m_lastCommitText.empty()) OPENSSL_cleanse(&self->m_lastCommitText[0], self->m_lastCommitText.size());
         self->m_lastCommitText.clear();
     }
+    // --- Readeck (readeck.h) — worker thread only ---------------------------------------------------------
+    // Own HTTP session: no cookies and no page can reach it. fn runs on this thread with the status (0 = no
+    // answer) and the JSON reply; never after shutdown began.
+    void post(const std::string &url, const QJsonObject &body, const std::string &token, Reply fn) {
+        SoupMessage *msg = soup_message_new("POST", url.c_str());
+        if (!msg) { fn(0, {}); return; }
+        if (!m_http) m_http = soup_session_new_with_options("timeout", 30, "user-agent", "rmweb", nullptr);
+        soup_message_add_flags(msg, SOUP_MESSAGE_NO_REDIRECT);   // a redirect must not carry the token elsewhere
+        SoupMessageHeaders *h = soup_message_get_request_headers(msg);
+        soup_message_headers_replace(h, "Accept", "application/json");
+        if (!token.empty()) soup_message_headers_replace(h, "Authorization", ("Bearer " + token).c_str());
+        const QByteArray json = QJsonDocument(body).toJson(QJsonDocument::Compact);
+        GBytes *b = g_bytes_new(json.constData(), gsize(json.size()));
+        soup_message_set_request_body_from_bytes(msg, "application/json", b);
+        g_bytes_unref(b);
+        struct Call { SoupMessage *msg; Reply fn; };
+        soup_session_send_and_read_async(m_http, msg, G_PRIORITY_DEFAULT, m_cancel,
+            [](GObject *obj, GAsyncResult *res, gpointer d) {
+                std::unique_ptr<Call> c(static_cast<Call*>(d));
+                GError *err = nullptr;
+                GBytes *out = soup_session_send_and_read_finish(SOUP_SESSION(obj), res, &err);
+                if (err && g_error_matches(err, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
+                    g_clear_error(&err); g_object_unref(c->msg); return;
+                }
+                if (err) qWarning("[readeck] request failed: %s", err->message);
+                const int status = out ? int(soup_message_get_status(c->msg)) : 0;
+                QJsonObject reply;
+                if (out) {
+                    gsize n = 0; const char *p = static_cast<const char*>(g_bytes_get_data(out, &n));
+                    reply = QJsonDocument::fromJson(QByteArray(p, qsizetype(n))).object();
+                    g_bytes_unref(out);
+                }
+                g_clear_error(&err); g_object_unref(c->msg);
+                c->fn(status, reply);
+            }, new Call{ msg, std::move(fn) });
+    }
+    void emitReadeck() {
+        Q_EMIT readeckChanged(m_readeck.connected(), m_readeckSaved.count(noFragment(m_curUrl)) > 0);
+    }
+    static std::string noFragment(const std::string &u) { return u.substr(0, u.find('#')); }
+
+    // Settings row: connect, or (two taps) disconnect.
+    void readeckSetting() {
+        if (!m_readeck.connected()) { askPin(PinAsk::ReadeckServer); return; }
+        const gint64 now = g_get_monotonic_time();
+        if (now - m_readeckArmedUs > 8 * G_USEC_PER_SEC) {
+            m_readeckArmedUs = now;
+            Q_EMIT notice(QStringLiteral("Tap again to disconnect from Readeck"));
+            return;
+        }
+        m_readeckArmedUs = 0;
+        // Withdraw the token on the server too; if that fails it stays listed there until removed by hand.
+        post(m_readeck.server + "/api/oauth/revoke", { { "token", QString::fromStdString(m_readeck.token) } },
+             m_readeck.token, [](int status, const QJsonObject &) { qInfo("[readeck] token withdrawn: %d", status); });
+        const bool ok = rmweb::eraseReadeck(m_profileDir);
+        m_readeck = {}; m_readeckSaved.clear();
+        Q_EMIT notice(ok ? QStringLiteral("Disconnected from Readeck") : QStringLiteral("Could not remove the Readeck connection"));
+        emitReadeck();
+        openSettings();
+    }
+    // Device sign-in: register, get a code, open Readeck's approval page here in the browser, wait for the token.
+    void readeckConnect(const std::string &server) {
+        const int gen = ++m_readeckGen;   // a second attempt makes the first one stop waiting
+        const auto failed = [this](int status) {
+            qWarning("[readeck] connect failed, status %d", status);
+            Q_EMIT notice(status ? QStringLiteral("No Readeck with sign-in found there (answer %1)").arg(status)
+                                 : QStringLiteral("Could not reach that server"));
+        };
+        Q_EMIT notice(QStringLiteral("Contacting Readeck…"));
+        const QJsonObject client{ { "client_name", "rmweb" }, { "client_uri", "https://github.com/exp78/rmweb" },
+            { "software_id", "7d0f3a52-5f0e-4b1c-9a53-6c1d6f0f7b1e" }, { "software_version", "1" },
+            { "grant_types", QJsonArray{ kDeviceGrant } } };
+        post(server + "/api/oauth/client", client, {}, [=](int status, const QJsonObject &r) {
+            const QString id = r["client_id"].toString();
+            if (id.isEmpty()) { failed(status); return; }
+            post(server + "/api/oauth/device", { { "client_id", id }, { "scope", "bookmarks:write" } }, {},
+                 [=](int status2, const QJsonObject &d) {
+                const QString code = d["device_code"].toString(), page = d["verification_uri_complete"].toString();
+                // The approval page must be on the server the user named.
+                if (code.isEmpty() || rmweb::originFromUrl(page.toStdString()) != rmweb::originFromUrl(server)) {
+                    failed(status2); return;
+                }
+                qInfo("[readeck] waiting for approval");
+                Q_EMIT notice(QStringLiteral("Sign in to Readeck and approve rmweb"));
+                loadUrl(page);
+                readeckPoll(server, id, code, gen, std::max(5, d["interval"].toInt()),
+                            g_get_monotonic_time() + std::max(60, d["expires_in"].toInt()) * G_USEC_PER_SEC);
+            });
+        });
+    }
+    void readeckPoll(const std::string &server, const QString &id, const QString &code, int gen, int secs, gint64 until) {
+        auto *fn = new std::function<void()>([=] {
+            if (gen != m_readeckGen) return;
+            post(server + "/api/oauth/token", { { "grant_type", kDeviceGrant }, { "client_id", id }, { "device_code", code } }, {},
+                 [=](int status, const QJsonObject &r) {
+                if (gen != m_readeckGen) return;
+                const std::string token = r["access_token"].toString().toStdString();
+                const QString err = r["error"].toString();
+                if (!token.empty()) {
+                    m_readeck = { server, token };
+                    const bool ok = rmweb::saveReadeck(m_profileDir, m_readeck);
+                    qInfo("[readeck] connected, stored=%d", ok);
+                    Q_EMIT notice(ok ? QStringLiteral("Readeck connected: use the box button to save pages")
+                                     : QStringLiteral("Readeck connected, but only until you quit"));
+                    emitReadeck();
+                } else if ((status == 0 || status >= 500 || err == "authorization_pending" || err == "slow_down")
+                           && g_get_monotonic_time() < until) {
+                    readeckPoll(server, id, code, gen, secs, until);   // not approved yet, or a network hiccup
+                } else {
+                    qWarning("[readeck] sign-in ended: %d %s", status, qPrintable(err));
+                    Q_EMIT notice(err == "access_denied" ? QStringLiteral("Readeck: access was not approved")
+                                                         : QStringLiteral("Readeck sign-in ran out: connect again in Settings"));
+                }
+            });
+        });
+        GSource *s = g_timeout_source_new_seconds(guint(secs));
+        g_source_set_callback(s, [](gpointer d) -> gboolean { (*static_cast<std::function<void()>*>(d))(); return G_SOURCE_REMOVE; },
+                              fn, [](gpointer d) { delete static_cast<std::function<void()>*>(d); });
+        g_source_attach(s, m_ctx);
+        g_source_unref(s);
+    }
+    // Toolbar button: send the page as it is on the screen.
+    void readeckSave() {
+        marshalToCtx([this] {
+            if (!m_view || !m_readeck.connected() || m_readeckBusy) return;
+            const std::string origin = rmweb::originFromUrl(m_curUrl);
+            const QString no = origin.empty() ? QStringLiteral("Open an article first")
+                : origin == rmweb::originFromUrl(m_readeck.server) ? QStringLiteral("This page is already in Readeck")
+                : m_readeckSaved.count(noFragment(m_curUrl)) ? QStringLiteral("Already saved to Readeck") : QString();
+            if (!no.isEmpty()) { Q_EMIT notice(no); return; }
+            m_readeckBusy = true;
+            Q_EMIT notice(QStringLiteral("Saving to Readeck…"));
+            // The address comes from the page itself, so it always belongs to the HTML that is sent.
+            const std::string js = std::string("location.href+'\\n'+(document.documentElement.hasAttribute('data-rmweb-reader')"
+                                               "&&window.__rmwebPage||") + kPageCopy + "())";
+            webkit_web_view_evaluate_javascript(m_view, js.c_str(), -1, nullptr, nullptr, m_cancel, &WpeEngine::onPageCopied, this);
+        });
+    }
+    static void onPageCopied(GObject *obj, GAsyncResult *res, gpointer data) {
+        bool cancelled; JSCValue *v = finishJsEval(obj, res, &cancelled);
+        if (cancelled) return;
+        auto *self = static_cast<WpeEngine*>(data);
+        QString out;
+        if (v) { if (jsc_value_is_string(v)) { char *s = jsc_value_to_string(v); out = QString::fromUtf8(s); g_free(s); } g_object_unref(v); }
+        const qsizetype nl = out.indexOf(QLatin1Char('\n'));
+        const std::string url = noFragment(out.left(std::max<qsizetype>(nl, 0)).toStdString());
+        if (rmweb::originFromUrl(url).empty()) {
+            self->m_readeckBusy = false;
+            Q_EMIT self->notice(QStringLiteral("Could not read this page"));
+            return;
+        }
+        self->post(self->m_readeck.server + "/api/bookmarks",
+            { { "url", QString::fromStdString(url) }, { "html", out.mid(nl + 1) } }, self->m_readeck.token,
+            [self, url, size = out.size()](int status, const QJsonObject &) {
+                self->m_readeckBusy = false;
+                qInfo("[readeck] saved page of %lld characters: %d", (long long)size, status);
+                const bool ok = status >= 200 && status < 300;
+                if (ok) self->m_readeckSaved.insert(url);
+                Q_EMIT self->notice(ok ? QStringLiteral("Saved to Readeck")
+                    : status == 0 ? QStringLiteral("Not saved: could not reach Readeck")
+                    : status == 401 || status == 403 ? QStringLiteral("Not saved: connect Readeck again in Settings")
+                    : QStringLiteral("Not saved: Readeck answered %1").arg(status));
+                self->emitReadeck();
+            });
+    }
+
     // --- saved passwords (vault.h) — worker thread only, like every other store -------------------------
     std::string passwordState() const {
         return !m_vault.exists() ? "off" : m_vault.unlocked() ? "unlocked" : "locked";
@@ -1269,8 +1468,11 @@ public Q_SLOTS:
         m_pinAsk = what;
         const QString ask = what == PinAsk::Choose ? QStringLiteral("Choose a PIN: 6 or more letters or digits")
                           : what == PinAsk::Repeat ? QStringLiteral("Type the same PIN again")
+                          : what == PinAsk::ReadeckServer ? QStringLiteral("Address of your Readeck server")
                                                    : QStringLiteral("PIN for saved passwords");
-        Q_EMIT pinRequested(problem.isEmpty() ? ask : problem + QStringLiteral(". ") + ask);
+        const bool server = what == PinAsk::ReadeckServer;
+        Q_EMIT pinRequested(problem.isEmpty() ? ask : problem + QStringLiteral(". ") + ask, !server,
+                            server ? QString::fromStdString(rmweb::suggestReadeck(m_history)) : QString());
     }
     // Done with the PIN prompt: back to the login field it interrupted, or refresh the settings page.
     void pinDone() {
@@ -1318,6 +1520,11 @@ public Q_SLOTS:
                                      : QStringLiteral("Could not create the password store"));
                     pinDone();
                 }
+            } else if (was == PinAsk::ReadeckServer) {
+                m_pinAsk = PinAsk::None;
+                const std::string server = rmweb::readeckServer(pin);
+                if (server.empty()) Q_EMIT notice(QStringLiteral("That is not a server address"));
+                else readeckConnect(server);
             } else if (was == PinAsk::Unlock) {
                 long wait = 0;
                 const gint64 t0 = g_get_monotonic_time();
@@ -1574,7 +1781,7 @@ private:
     std::string buildReaderApplyJs() {
         std::string css = m_settings.readerDark ? kReaderCssDark : kReaderCss;   // start-page theme setting
         replaceAll(css, "__FS__", std::to_string(m_readerFont));   // A-/A+ adjustable
-        std::string glue = kReaderGlue; replaceAll(glue, "__CSS__", css);
+        std::string glue = kReaderGlue; replaceAll(glue, "__CSS__", css); replaceAll(glue, "__COPY__", kPageCopy);
         return m_readabilityJs + "\n" + glue;
     }
     void applyReader() {
@@ -2038,6 +2245,7 @@ private:
                     self->m_curScroll = rmweb::scrollPosFor(self->m_scroll, url);
                     if (self->m_curScroll > 0) self->scheduleScrollRestore(self->m_curScroll);
                     Q_EMIT self->bookmarkedChanged(rmweb::isBookmarked(self->m_bookmarks, url));
+                    self->emitReadeck();
                     // "Rendering…" only if content has not painted yet. If first-content already
                     // arrived during the load (common), do not raise the badge — and clear it if it
                     // was left on from a race (early first-content + late LOAD_FINISHED stuck it).
@@ -2053,6 +2261,7 @@ private:
                 } else {
                     self->m_curUrl.clear(); self->m_curTitle.clear();
                     Q_EMIT self->bookmarkedChanged(false);
+                    self->emitReadeck();
                     // file:// pages (start page) don't need the "Rendering…" badge.
                     if (self->m_renderingState) {
                         self->m_renderingState = false;
@@ -2227,14 +2436,12 @@ private:
 
     // Row-diff a fresh SHM buffer against the last EMITTED frame (worker-local m_prevFrame): memcmp
     // per row (stride-safe on both sides — the SHM row stride and QImage's bytesPerLine differ),
-    // exact left/right edges scanned only on rows that differ. Returns the damage bbox, or a NULL
-    // rect for "unknown/full" (no previous frame, size/format mismatch). A sig-changed frame always
-    // yields a non-empty bbox (the changed sample's row differs); an empty one is treated as full
-    // by the caller anyway.
+    // exact left/right edges scanned only on rows that differ. Returns the damage bbox:
+    // the whole frame without a comparable previous one, empty when nothing changed.
     static QRect bufferDiffBBox(const uchar *pix, int stride, int w, int h, const QImage &prev,
                                 int *rowsChanged) {
         if (prev.isNull() || prev.width() != w || prev.height() != h
-                || prev.format() != QImage::Format_ARGB32) return QRect();
+                || prev.format() != QImage::Format_ARGB32) { *rowsChanged = h; return QRect(0, 0, w, h); }   // first frame
         int top = h, bot = -1, left = w, right = -1, rows = 0;
         for (int y = 0; y < h; ++y) {
             const uchar *ra = pix + static_cast<gsize>(y) * stride;
@@ -2311,9 +2518,13 @@ private:
         }
         // Skip identical frames: WebKit re-submits the same composited buffer on its idle heartbeat, and
         // the rAF page-turn pulse yields several identical ticks. Only repaint the e-ink when pixels change
-        // — this kills the wasteful periodic re-present and any flicker from the nudge.
-        const bool changed = (sig != self->m_lastSig);
-        self->m_lastSig = sig;
+        // — this kills the wasteful periodic re-present and any flicker from the nudge. Compare every pixel:
+        // the sampled fingerprint above misses small changes (a name typed into a field, a ticked checkbox),
+        // which then stayed invisible until something else redrew the page.
+        const gint64 tDiff = g_get_monotonic_time();
+        int rowsChanged = 0;
+        QRect dirty = bufferDiffBBox(pix, stride, w, h, self->m_prevFrame, &rowsChanged);
+        const bool changed = !dirty.isEmpty();
 
         const double dt   = self->m_lastBufUs ? (tIn - self->m_lastBufUs) / 1000.0 : 0.0;
         const double flip = self->m_pageUs    ? (tIn - self->m_pageUs)    / 1000.0 : -1.0;
@@ -2329,9 +2540,6 @@ private:
         // (m_prevFrame, worker-only) and ship just the damage strip. Full frame on first/size-change/
         // unknown; a strip is exactly the bbox (bbox-sized QImage) and the GUI merges it in place.
         // m_prevFrame is a WORKER-OWNED deep copy (never shared — strip merges write in place).
-        const gint64 tDiff = g_get_monotonic_time();
-        int rowsChanged = 0;
-        QRect dirty = bufferDiffBBox(pix, stride, w, h, self->m_prevFrame, &rowsChanged);
         // Big damage (real page turns) ships FULL frames, not strips: WebKit's tiled renderer can
         // paint the same viewport in passes seconds apart, so a turn arrives as several strips at
         // different scroll positions. Full replacement self-heals that every frame; strips would
@@ -2341,8 +2549,8 @@ private:
         int stripMaxRows = int(kPanelH * 0.6);   // runtime panel height (Move differs)
         if (const int v = qEnvironmentVariableIntValue("RMWEB_STRIP_MAX_ROWS"); v >= 0
                 && qEnvironmentVariableIsSet("RMWEB_STRIP_MAX_ROWS")) stripMaxRows = v;   // 0 = strips off
-        if (dirty.isEmpty() || dirty == QRect(0, 0, w, h) || dirty.height() > stripMaxRows)
-            dirty = QRect();   // no damage / most of the screen — full frame
+        if (dirty == QRect(0, 0, w, h) || dirty.height() > stripMaxRows)
+            dirty = QRect();   // most of the screen — full frame
         QImage img(pix, w, h, stride, QImage::Format_ARGB32);   // SHM wrap (B,G,R,A == ARGB32)
         if (dirty.isNull()) {
             // WPE SHM memory order is B,G,R,A (ARGB8888 little-endian) == QImage::Format_ARGB32.
@@ -2374,7 +2582,6 @@ private:
     gint64 m_startUs = 0;     // monotonic origin (set in start) — all "@Xms" timings are relative to it
     gint64 m_lastBufUs = 0;   // previous buffer-rendered time — gives the inter-frame interval
     gint64 m_pageUs = 0;      // last page-flip dispatch time — gives swipe -> rendered-frame latency
-    unsigned m_lastSig = 0;   // fingerprint of the last emitted frame — to drop identical (dup) frames
     QImage m_prevFrame;       // WORKER-ONLY: deep copy of the last emitted frame — the row-diff base
                               // (never shared with an emitted image; strip merges write it in place)
     int m_lastNonWhite = 9999; // non-white grid samples in the latest frame (low => ~blank => render failed)
@@ -2427,7 +2634,14 @@ private:
     bool m_lastProbePeek = false;                   // the in-flight tap probe is a long-press peek (no linkMissed)
     rmweb::FieldKind m_pendingFieldKind = rmweb::FieldKind::None;   // kind of the last focused field (autofill learn)
     rmweb::Vault m_vault;                 // saved logins, encrypted under the user's PIN (vault.bin)
-    PinAsk m_pinAsk = PinAsk::None;       // what the open PIN prompt is for
+    static constexpr const char *kDeviceGrant = "urn:ietf:params:oauth:grant-type:device_code";
+    rmweb::Readeck m_readeck;             // connected Readeck server (readeck.txt)
+    SoupSession *m_http = nullptr;        // requests to Readeck; made on first use
+    std::set<std::string> m_readeckSaved; // pages saved this session: a second tap must not save them twice
+    bool m_readeckBusy = false;           // one save at a time
+    int m_readeckGen = 0;                 // current sign-in attempt
+    gint64 m_readeckArmedUs = 0;          // first tap on "disconnect"
+    PinAsk m_pinAsk = PinAsk::None;       // what the open prompt is for
     std::string m_pinFirst;               // first entry while choosing a PIN
     bool m_pinForField = false;           // the prompt interrupted a password field: go back to it after
     bool m_pinDeclined = false;           // Cancel on a login page: do not ask again this session
@@ -2627,14 +2841,15 @@ public:
         if (m_editing) drawKeyboard(p, w, h); // URL keyboard only while editing
     }
     // Hit-test a tap against the chrome bar (panel px); returns the control, or None (off / below the bar).
-    enum Hit { None, Back, Fwd, Reload, Home, Address, AddressClear, ZoomOut, ZoomIn, Bookmark, Reader, Power };
+    enum Hit { None, Back, Fwd, Reload, Home, Address, AddressClear, ZoomOut, ZoomIn, Bookmark, Save, Reader, Power };
     // Right-cluster geometry (panel px) — ONE source for hit-test, pressed overlay and painting.
-    struct ChromeX { int powerX, readerX, starX, zInX, zOutX; };
+    struct ChromeX { int powerX, readerX, saveX, starX, zInX, zOutX; };
     ChromeX chromeLayout() const {
         ChromeX c;
-        c.powerX  = int(width()) - kPowerW();         // right: A- | A+ | ★ | Reader | Power
+        c.powerX  = int(width()) - kPowerW();         // right: A- | A+ | ★ | (Save) | Reader | Power
         c.readerX = c.powerX - kReaderW();
-        c.starX   = c.readerX - kStarW();
+        c.saveX   = c.readerX - (m_readeck ? kStarW() : 0);   // only with a Readeck server
+        c.starX   = c.saveX - kStarW();
         c.zInX    = c.starX - kZoomW();
         c.zOutX   = c.zInX - kZoomW();
         return c;
@@ -2648,6 +2863,7 @@ public:
         if (x < kRelX() + kHomeW()) return Home;                // Home sits just after Reload
         if (x >= c.powerX)      return Power;
         if (x >= c.readerX)     return Reader;
+        if (x >= c.saveX)       return Save;
         if (x >= c.starX)       return Bookmark;
         if (x >= c.zInX)        return ZoomIn;
         if (x >= c.zOutX)       return ZoomOut;
@@ -2699,6 +2915,7 @@ public:
             case ZoomOut:  return QRectF(c.zOutX, 0, kZoomW(), kBarH());
             case ZoomIn:   return QRectF(c.zInX, 0, kZoomW(), kBarH());
             case Bookmark: return QRectF(c.starX, 0, kStarW(), kBarH());
+            case Save:     return QRectF(c.saveX, 0, c.readerX - c.saveX, kBarH());
             case Reader:   return QRectF(c.readerX, 0, kReaderW(), kBarH());
             case Power:    return QRectF(c.powerX, 0, kPowerW(), kBarH());
             default:       return QRectF();
@@ -2715,6 +2932,7 @@ public:
             case Reload:   m_loading ? iconStop(p, cx, cy) : iconReload(p, cx, cy); break;
             case Home:     iconHome(p, cx, cy); break;
             case Bookmark: iconStar(p, cx, cy, m_bookmarked); break;
+            case Save:     iconSave(p, cx, cy, m_readeckSaved); break;
             case Reader:   iconReader(p, cx, cy); break;
             case Power:    iconPower(p, cx, cy); break;
             case ZoomOut:
@@ -2759,8 +2977,12 @@ public:
         m_kbFlush.stop();
         scheduleDirty(editZones(), /*guardTouch=*/false);
     }
-    // PIN entry on the same keyboard; the page never sees the keys. Go -> pinEntered, Cancel -> pinCancelled.
-    void beginPinEntry(const QString &prompt) { beginFieldEdit(QString(), true, QString(), prompt); }
+    // A question from rmweb itself (PIN, server address) on the same keyboard; the page never sees the keys.
+    // Go -> pinEntered, Cancel -> pinCancelled.
+    void beginPromptEntry(const QString &prompt, bool masked, const QString &value) {
+        beginFieldEdit(value, masked, QString(), prompt);
+        if (!value.isEmpty()) setNotice(prompt + QStringLiteral(" — edit or press Go"));   // the hint is covered by the text
+    }
     void endEdit() {
         if (!m_editing) return;
         m_editPrompt.clear();
@@ -2955,6 +3177,10 @@ public Q_SLOTS:
     void setAddr(const QString &s) { if (s != m_addr)     { m_addr     = s; scheduleDirty(barZone()); } }
     void setReaderMode(bool v)     { if (v != m_readerMode)  { m_readerMode  = v; scheduleDirty(barZone()); } }
     void setReaderable(bool v)     { if (v != m_readerable) { m_readerable = v; scheduleDirty(barZone()); } }
+    void setReadeck(bool connected, bool saved) {
+        if (connected == m_readeck && saved == m_readeckSaved) return;
+        m_readeck = connected; m_readeckSaved = saved; scheduleDirty(barZone());
+    }
     void setBookmarked(bool v) { if (v != m_bookmarked) { m_bookmarked = v; scheduleDirty(barZone()); } }
     void setNotice(const QString &s) {           // transient toast (find results, downloads)
         if (s.isEmpty()) return;
@@ -3182,6 +3408,7 @@ private:
             p->setPen(Qt::white); p->setBrush(Qt::NoBrush); drawChromeIcon(p, Reader);
         } else { pen(m_readerable); drawChromeIcon(p, Reader); }
         pen(true); drawChromeIcon(p, Bookmark);
+        if (m_readeck) { pen(true); drawChromeIcon(p, Save); }
         pen(true); drawChromeIcon(p, Power);
 
         // Pressed-button flash: black rounded chip + the same icon in white, over the normal bar.
@@ -3254,6 +3481,14 @@ private:
         }
         if (filled) { p->setBrush(p->pen().color()); p->drawPolygon(star); p->setBrush(Qt::NoBrush); }
         else          p->drawPolygon(star);
+    }
+    void iconSave(QPainter *p, qreal cx, qreal cy, bool saved) const {     // lucide/archive; a tick once saved
+        QPainterPath pp;
+        pp.addRect(QRectF(ig(cx, cy, 2, 3), ig(cx, cy, 22, 8)));
+        pp.moveTo(ig(cx, cy, 4, 8)); pp.lineTo(ig(cx, cy, 4, 21)); pp.lineTo(ig(cx, cy, 20, 21)); pp.lineTo(ig(cx, cy, 20, 8));
+        if (saved) { pp.moveTo(ig(cx, cy, 8.5, 14.5)); pp.lineTo(ig(cx, cy, 11, 17)); pp.lineTo(ig(cx, cy, 15.5, 12)); }
+        else       { pp.moveTo(ig(cx, cy, 9.5, 12.5)); pp.lineTo(ig(cx, cy, 14.5, 12.5)); }
+        strokeIcon(p, pp);
     }
     void iconPower(QPainter *p, qreal cx, qreal cy) const {    // lucide/power: bar + ring (gap at top)
         QPainterPath pp;
@@ -3531,6 +3766,7 @@ private:
     bool m_rendering = false;            // load finished, page compositing on llvmpipe -> show "Rendering…" badge
     bool m_readerMode = false, m_readerable = false;
     bool m_bookmarked = false;   // current page is bookmarked -> filled star
+    bool m_readeck = false, m_readeckSaved = false;   // Save button shown / this page already saved
     QString m_addr;
     bool m_editing = false;             // URL-entry mode: the on-screen keyboard is shown over the page
     bool m_editField = false;           // editing a PAGE form field (vs the address bar URL)
@@ -4036,6 +4272,7 @@ int main(int argc, char **argv) {
         QObject::connect(&engine, &WpeEngine::readerableChanged, view, &WpeView::setReaderable);
         QObject::connect(&engine, &WpeEngine::bookmarkedChanged, view,
                          [view](bool on){ view->setBookmarked(on); }, Qt::QueuedConnection);
+        QObject::connect(&engine, &WpeEngine::readeckChanged, view, &WpeView::setReadeck, Qt::QueuedConnection);
         QObject::connect(&engine, &WpeEngine::renderFailed,      view, &WpeView::setRenderFailed);
         QObject::connect(&engine, &WpeEngine::tlsStateChanged,   view, &WpeView::setTlsState);
         QObject::connect(&engine, &WpeEngine::readProgressChanged, view, &WpeView::setReadProgress);
@@ -4082,7 +4319,7 @@ int main(int argc, char **argv) {
         QObject::connect(&engine, &WpeEngine::fieldFocused, view,
                          [view](const QString &v, bool masked, const QString &s){ view->beginFieldEdit(v, masked, s); },
                          Qt::QueuedConnection);
-        QObject::connect(&engine, &WpeEngine::pinRequested, view, &WpeView::beginPinEntry, Qt::QueuedConnection);
+        QObject::connect(&engine, &WpeEngine::pinRequested, view, &WpeView::beginPromptEntry, Qt::QueuedConnection);
         QObject::connect(view, &WpeView::pinEntered, &app, [&engine](const QString &t){ engine.pinEntered(t); });
         QObject::connect(view, &WpeView::pinCancelled, &app, [&engine]{ engine.pinCancelled(); });
         QObject::connect(view, &WpeView::fieldTextEntered, &app, [&engine, view](const QString &t){
@@ -4150,6 +4387,7 @@ int main(int argc, char **argv) {
                     case WpeView::ZoomIn:  view->forceNextContent(); engine.zoomBy(+1);   return;
                     case WpeView::Address: view->beginEdit();  return;   // open the on-screen URL keyboard
                     case WpeView::Bookmark: engine.toggleBookmark(); return;
+                    case WpeView::Save:     engine.readeckSave();    return;
                     case WpeView::Power:
                         // Two-tap exit: the first tap only arms (toast, 3 s window — armPower).
                         // The second drains the panel (an active e-ink update must finish —

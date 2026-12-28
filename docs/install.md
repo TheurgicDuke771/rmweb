@@ -94,6 +94,19 @@ them in on the same site. It asks for the PIN once each time you open it.
 - Cookies are not covered: `cookies.sqlite`, which keeps you signed in to sites, is not encrypted.
 - A `passwords.txt` from 0.9.7 or earlier is moved into the encrypted file when you choose a PIN, then erased.
 
+## Saving pages to Readeck
+
+Settings -> Save pages to Readeck, then type the address of your Readeck server (0.23 tested). Readeck's own
+page opens: sign in and approve rmweb. A box button then appears in the toolbar; tapping it saves the page
+on the screen, and the box shows a tick once Readeck has it.
+
+- rmweb sends the text as it is in the browser, so articles you can read while signed in are saved in full.
+  Your Readeck server fetches the pictures itself, so pictures that need a sign-in can be missing.
+- In reader mode the original page is saved, not the reader view.
+- `readeck.txt` in the profile holds an access key, not your password. The key is not encrypted. It can add,
+  change and delete bookmarks but not read them. "Disconnect" withdraws it; you can also remove it in Readeck, in your profile.
+- Without `https://` in front, an address is taken as https; a plain IP address is taken as http.
+
 ## Home-screen icon (optional, layer B: XOVI + AppLoad)
 
 The icon needs the community extension stack on the device: **XOVI** (LD_PRELOAD hook framework) +

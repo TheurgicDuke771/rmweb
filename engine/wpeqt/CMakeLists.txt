@@ -15,7 +15,7 @@ pkg_check_modules(WPE REQUIRED IMPORTED_TARGET
     wpe-webkit-2.0 wpe-platform-2.0 glib-2.0 gobject-2.0 libcrypto)
 
 qt_add_executable(rmweb-wpeqt main.cpp)
-target_link_libraries(rmweb-wpeqt PRIVATE Qt6::Gui Qt6::Qml Qt6::Quick PkgConfig::WPE)
+target_link_libraries(rmweb-wpeqt PRIVATE Qt6::Gui Qt6::Qml Qt6::Quick PkgConfig::WPE soup-3.0)   # libsoup: WebKit's own HTTP library, in the bundle
 # WPE/WebKit pull in GLib's gio, whose GDBus structs have members named `signals`/`slots`.
 # Disable Qt's `signals`/`slots`/`emit` keyword macros (we use Q_SIGNALS/Q_SLOTS/Q_EMIT).
 target_compile_definitions(rmweb-wpeqt PRIVATE QT_NO_KEYWORDS)

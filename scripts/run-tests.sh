@@ -7,7 +7,7 @@ fail=0
 for t in tests/*_test.cpp; do
   name="$(basename "$t" .cpp)"
   flags=()
-  if [ "$name" = vault_test ]; then   # the only test that needs a library: OpenSSL 3
+  if [ "$name" = vault_test ] || [ "$name" = readeck_test ]; then   # vault.h needs OpenSSL 3
     read -r -a flags <<< "$(PKG_CONFIG_PATH="${PKG_CONFIG_PATH:-}:/opt/homebrew/opt/openssl@3/lib/pkgconfig" pkg-config --cflags --libs libcrypto)"
   fi
   if clang++ -std=c++17 -Wall -Wextra -o "build/$name" "$t" ${flags[@]+"${flags[@]}"}; then
