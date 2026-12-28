@@ -1,10 +1,10 @@
 #!/bin/sh
 # AppLoad entry point for rmweb (registered via exthome/appload/rmweb/external.manifest.json).
-# AppLoad spawns external apps as CHILDREN of xochitl (QProcess), but the rmweb launcher
-# stops xochitl to take the framebuffer — and `systemctl stop xochitl` SIGTERMs every
-# process in xochitl's cgroup, which would kill this launcher before the browser starts.
-# Re-parent into an independent systemd scope first: the cgroup kill then can't reach us,
-# and the launcher's EXIT trap brings xochitl (with XOVI/AppLoad) back on quit (⏻ button).
+# The manifest asks for a window ("qtfb": true): AppLoad sets QTFB_KEY and rmweb draws into it while
+# xochitl keeps running. AppLoad spawns apps as CHILDREN of xochitl, so a xochitl restart would
+# kill us with its cgroup and leave the /usr/libexec overlay mounted. An independent systemd scope
+# lets the launcher clean up. It also covers full-screen mode ("qtfb": false), where the launcher
+# itself stops xochitl. --scope execs in place, so AppLoad's X still signals the launcher.
 set -u
 R="${RMWEB_ROOT:-/home/root/rmweb}"
 if command -v systemd-run >/dev/null 2>&1; then

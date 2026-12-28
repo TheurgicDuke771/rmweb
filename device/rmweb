@@ -1,7 +1,8 @@
 #!/bin/sh
 # rmweb — production launcher (runs ON the reMarkable Paper Pro). Stops xochitl, sets up the WPE runtime,
 # runs the browser, and ALWAYS restores xochitl on exit (clean quit, crash, or kill) so the device is never
-# left with a blank panel. See docs/superpowers/specs/2026-06-30-rmweb-phase5-packaging-design.md.
+# left with a blank panel. Launched as an AppLoad window (QTFB_KEY set), it never touches xochitl: the browser
+# draws into the window and quitting just closes it. See docs/superpowers/specs/2026-06-30-rmweb-phase5-packaging-design.md.
 set -u
 R="${RMWEB_ROOT:-/home/root/rmweb}"
 LOCK="$R/.lock"
@@ -41,7 +42,8 @@ cleanup(){
   # kill/kill -9 are async: wait until the app is actually gone and has released the
   # epaper framebuffer, otherwise xochitl starts into a held framebuffer and crashes.
   i=0; while pgrep rmweb-wpeqt >/dev/null 2>&1 && [ "$i" -lt 10 ]; do sleep 1; i=$((i+1)); done
-  sleep 2
+  # (An AppLoad window holds no framebuffer, so there is nothing more to wait for.)
+  [ -n "${STOPPED:-}" ] && sleep 2
   # xochitl has StartLimitIntervalSec=600/Burst=4 and OnFailure=emergency.target: a handful of
   # stops/starts within 10 min (xovi toggle + rmweb launch/quit cycles) trips an EMERGENCY REBOOT.
   # Clear the burst counter so this legitimate restore start can never be the one that trips it.
@@ -53,7 +55,9 @@ cleanup(){
     fi
     systemctl is-active --quiet xochitl || log "WARN: xochitl still not active after restart"
   fi
-  [ -n "${MOUNTED:-}" ] && umount /usr/libexec 2>/dev/null
+  if [ -n "${MOUNTED:-}" ]; then   # busy until the last killed helper is gone: retry for a few seconds
+    i=0; until umount /usr/libexec 2>/dev/null || [ "$i" -ge 10 ]; do sleep 0.5; i=$((i+1)); done
+  fi
   # Release the lock ONLY if it's still ours (a takeover run replaced it with its own pid).
   [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ] && rm -rf "$LOCK"
 }
@@ -80,7 +84,9 @@ echo $$ > "$LOCK/pid"
 
 rotate_log   # bound the persistent log before this run's appends
 log "start"
-if systemctl is-active --quiet xochitl; then
+if [ -n "${QTFB_KEY:-}" ]; then
+  log "running as an AppLoad window (xochitl keeps running)"
+elif systemctl is-active --quiet xochitl; then
   log "stopping xochitl"
   # STOPPED before the stop: on the appload fallback path (no systemd-run) the stop SIGTERMs our own
   # cgroup — a TERM landing mid-stop must still find STOPPED set so cleanup restarts xochitl.
@@ -104,6 +110,8 @@ fi
 
 # shellcheck source=/dev/null
 . "$R/rmweb-env.sh"
+# AppLoad window: Qt only paints into the window's shared memory, never onto the panel.
+[ -n "${QTFB_KEY:-}" ] && export QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software
 
 rotate_log   # the app's own append below is the main growth source
 log "launch rmweb-wpeqt $*"

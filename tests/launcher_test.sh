@@ -95,4 +95,17 @@ echo "$out" | grep -q "stale" || { echo "  FAIL: expected a stale-lock notice"; 
 want "systemctl stop xochitl"; want "systemctl start xochitl"
 [ -d "$R/.lock" ] && { echo "  FAIL: lock not released"; fails=$((fails+1)); }
 
+echo "case 11: AppLoad window: xochitl is never touched, the overlay is unmounted, Qt stays off the panel"
+setup
+{ echo '#!/bin/sh'; echo 'echo "app qpa=$QT_QPA_PLATFORM key=$QTFB_KEY" >> "'"$STUBLOG"'"'; } > "$R/bin/rmweb-wpeqt"
+QTFB_KEY=42 PATH="$STUBS:$PATH" RMWEB_ROOT="$R" XOCHITL_ACTIVE=1 sh "$LAUNCHER"
+nowant "systemctl"; want "app qpa=offscreen key=42"; want "umount /usr/libexec"
+[ -d "$R/.lock" ] && { echo "  FAIL: lock not released"; fails=$((fails+1)); }
+
+echo "case 12: AppLoad window closed with X (TERM): cleans up, still never touches xochitl"
+setup; APP_MODE=hang QTFB_KEY=42 PATH="$STUBS:$PATH" RMWEB_ROOT="$R" XOCHITL_ACTIVE=1 sh "$LAUNCHER" &
+LPID=$!; sleep 1; kill -TERM "$LPID" 2>/dev/null; wait "$LPID" 2>/dev/null
+nowant "systemctl"; want "umount /usr/libexec"
+[ -d "$R/.lock" ] && { echo "  FAIL: lock not released after TERM"; fails=$((fails+1)); }
+
 if [ "$fails" = 0 ]; then echo "launcher_test: OK"; else echo "launcher_test: $fails FAIL"; exit 1; fi

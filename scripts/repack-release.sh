@@ -13,6 +13,12 @@ tar -C "$W" -xzf "$IN"
 [ ! -e "$W/lib/libicuuc.so.74" ] || { echo "[repack] ERROR: $IN already contains ICU 74" >&2; exit 1; }
 
 scripts/compat-libs.sh "$W"
+# RMWEB_APP=<binary>: also swap in a rebuilt app and this checkout's device scripts.
+if [ -n "${RMWEB_APP:-}" ]; then
+  cp "$RMWEB_APP" "$W/bin/rmweb-wpeqt"; chmod 755 "$W/bin/rmweb-wpeqt"
+  cp device/rmweb device/rmweb-env.sh device/install.sh device/appload-entry.sh "$W/"
+  cp -R device/appload "$W/"
+fi
 cp LICENSE NOTICE "$W/"
 VER="$(cat "$W/VERSION")$SUF"; echo "$VER" > "$W/VERSION"
 

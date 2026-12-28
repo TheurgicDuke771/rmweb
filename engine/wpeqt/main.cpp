@@ -40,6 +40,9 @@
 #include <dirent.h>
 #include <poll.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <algorithm>
 #include <atomic>
@@ -131,6 +134,69 @@ extern "C" void crashHandler(int sig) {
 // stderr is line-buffered, so at most one partial line is lost; profile writes flush on the clean
 // path — only an immediate _Exit skips that (window <=1.5 s of debounced writes).
 static volatile sig_atomic_t g_termDrainOk = 0;    // display mode, GUI up: TERM may drain first
+// --- AppLoad window mode ---------------------------------------------------------------------
+// AppLoad's "qtfb" shows an external app's shared-memory framebuffer in a window inside the running
+// reMarkable UI and forwards that window's finger and pen input over a unix socket. It sets QTFB_KEY
+// for manifests with "qtfb": true; xochitl then keeps running, so quitting rmweb just closes the
+// window. Protocol: rm-appload src/qtfb/common.h (checked against v0.5.3 and v0.6.0).
+// Adapted from github.com/snydersaurus/rmweb (MIT), branch appload-window.
+struct QtfbClientMsg { uint8_t type; int32_t a, b, c, d, e; };
+struct QtfbServerMsg {
+    uint8_t type;
+    union {
+        struct { int32_t shmKey; size_t shmSize; } init;
+        struct { int32_t inputType, devId, x, y, d; } input;
+    };
+};
+static_assert(sizeof(QtfbClientMsg) == 24 && sizeof(QtfbServerMsg) == 32, "qtfb wire layout");
+enum { kQtfbInit = 0, kQtfbUpdate = 1, kQtfbUserInput = 4, kQtfbSetRefreshMode = 5, kQtfbFullRefresh = 6 };
+enum { kQtfbFmtRmppRgba = 2, kQtfbFmtMoveRgba = 5 };   // RGBA8888 at the panel's native size
+enum { kQtfbModeFast = 1, kQtfbModeContent = 3 };
+enum { kQtfbTouchPress = 0x10, kQtfbTouchRelease = 0x11, kQtfbTouchUpdate = 0x12,
+       kQtfbPenPress = 0x20, kQtfbPenRelease = 0x21, kQtfbPenUpdate = 0x22 };
+struct QtfbWindow {
+    int sock = -1;
+    QImage img;                 // wraps the shared memory: the view paints straight into the window
+    int contentPresents = 0;    // since the last full refresh (B&W fast mode cadence)
+    void send(uint8_t type, int a = 0, int b = 0, int c = 0, int d = 0, int e = 0) const {
+        const QtfbClientMsg m{ type, a, b, c, d, e };
+        if (::send(sock, &m, sizeof m, MSG_NOSIGNAL) < 0) qWarning("[qtfb] send failed: %s", strerror(errno));
+    }
+};
+static QtfbWindow *g_qtfb = nullptr;   // non-null = window mode; set once in main() before any thread
+static bool qtfbConnect(const char *key) {
+    gchar *model = nullptr;
+    const bool move = g_file_get_contents("/proc/device-tree/model", &model, nullptr, nullptr) && model
+                      && strstr(model, "Chiappa");   // Paper Pro Move; the Paper Pro is "Ferrari"
+    g_free(model);
+    const int w = move ? 954 : 1620, h = move ? 1696 : 2160;
+    const int sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    struct sockaddr_un addr{}; addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, "/tmp/qtfb.sock", sizeof(addr.sun_path) - 1);
+    if (sock < 0 || ::connect(sock, reinterpret_cast<struct sockaddr*>(&addr), sizeof addr) != 0) {
+        qWarning("[qtfb] cannot connect to /tmp/qtfb.sock: %s", strerror(errno)); return false;
+    }
+    QtfbClientMsg init{ kQtfbInit, int32_t(strtol(key, nullptr, 10)), 0, 0, 0, 0 };
+    reinterpret_cast<uint8_t*>(&init.b)[0] = move ? kQtfbFmtMoveRgba : kQtfbFmtRmppRgba;   // {i32 key; u8 format}
+    QtfbServerMsg reply{};
+    if (::send(sock, &init, sizeof init, MSG_NOSIGNAL) < 0
+            || recv(sock, &reply, sizeof reply, 0) < ssize_t(sizeof reply) || reply.type != kQtfbInit) {
+        qWarning("[qtfb] init refused"); return false;
+    }
+    char name[32]; snprintf(name, sizeof name, "/qtfb_%d", reply.init.shmKey);
+    const int fd = shm_open(name, O_RDWR, 0);
+    if (fd < 0 || reply.init.shmSize < size_t(w) * h * 4) {
+        qWarning("[qtfb] unusable framebuffer %s (%zu bytes)", name, reply.init.shmSize); return false;
+    }
+    void *mem = mmap(nullptr, reply.init.shmSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mem == MAP_FAILED) { qWarning("[qtfb] cannot map %s: %s", name, strerror(errno)); return false; }
+    g_qtfb = new QtfbWindow;
+    g_qtfb->sock = sock;
+    g_qtfb->img = QImage(static_cast<uchar*>(mem), w, h, w * 4, QImage::Format_RGBA8888);
+    qInfo("[qtfb] AppLoad window %dx%d", w, h);
+    return true;
+}
 static volatile sig_atomic_t g_termRequested = 0;  // SIGTERM latched (termHandler -> GUI poll timer)
 static volatile sig_atomic_t g_termDraining = 0;   // the clean exit is underway (poll re-entry guard:
                                                    // drainForExit runs on the GUI thread and can be
@@ -1657,7 +1723,8 @@ private:
                     } else {
                         qInfo("[library] imported %s", destPath.c_str());
                         auto *msg = new std::pair<WpeEngine*, std::string>(
-                            self, "Added to your library: " + name);
+                            self, (g_qtfb ? "Saved. In your library after the next restart: "
+                                          : "Added to your library: ") + name);
                         g_main_context_invoke_full(ctx, G_PRIORITY_DEFAULT,
                             [](gpointer p) -> gboolean {
                                 auto *m = static_cast<std::pair<WpeEngine*, std::string>*>(p);
@@ -2209,7 +2276,8 @@ public:
         }
         for (int i = 0; i < 256; ++i)   // factor by luma: darken mid-grey, keep black/white pinned
             m_toneLut[i] = i == 0 ? 1.0f : std::pow(i / 255.0f, m_textGamma) * 255.0f / i;
-        m_partial = qgetenv("RMWEB_PARTIAL") == "1";   // partial present is OPT-IN: the vendor
+        // (An AppLoad window always tracks damage: it takes exact rects and has no vendor render loop.)
+        m_partial = qgetenv("RMWEB_PARTIAL") == "1" || g_qtfb;   // partial present is OPT-IN: the vendor
         // EPRenderLoop still crashes intermittently on region presents under storms even with the
         // idempotent gate (device-verified 2026-09-25); full-screen presents are the safe default.
         connect(&m_settleFlash, &QTimer::timeout, this, [this]{
@@ -2561,6 +2629,7 @@ public Q_SLOTS:
     // demand. Retries once the panel is free (a present in flight gets the gate first); the settle
     // flash is stopped — a pending one would be redundant right after this.
     void clearGhosting() {
+        if (g_qtfb && !m_exiting) { g_qtfb->contentPresents = 0; g_qtfb->send(kQtfbFullRefresh); return; }
         if (!m_epd || m_exiting) return;
         if (m_inFlight) { QTimer::singleShot(500, this, [this]{ clearGhosting(); }); return; }
         m_settleFlash.stop();
@@ -2633,7 +2702,10 @@ public Q_SLOTS:
     // B&W fast mode (settings page): present grayscale frames — the panel's fast mono waveform develops
     // them fully, while colour content under a fast waveform stays washed out until a slow full pass.
     // And force that fast waveform ourselves per content present (presentFast below).
-    void setBwFast(bool v)         { if (v != m_bwFast) { m_bwFast = v; m_grayDirty = true; markDirtyAll(); schedule(); } }
+    void setBwFast(bool v) {
+        if (g_qtfb) g_qtfb->send(kQtfbSetRefreshMode, v ? kQtfbModeFast : kQtfbModeContent);
+        if (v != m_bwFast) { m_bwFast = v; m_grayDirty = true; markDirtyAll(); schedule(); }
+    }
     // Text boost (colour mode): darken text via a luma tone curve on the frame (paint() below).
     void setTextBoost(bool v)      { if (v != m_textBoost) { m_textBoost = v; m_tonedDirty = true; markDirtyAll(); schedule(); } }
     // Settle flash (settings page): one full-quality develop after the page goes quiet. No repaint
@@ -3121,7 +3193,19 @@ private:
         m_nextGuardTouch = false;
         const QRect dirty = alignOut8(m_dirtyAccum);
         m_dirtyAccum = QRect();
-        if (regional && dirty != QRect(0, 0, kPanelW, kPanelH)) {
+        if (g_qtfb) {
+            // AppLoad window: paint the damage into the shared framebuffer and name the changed rect.
+            // No scene graph here, so "frameSwapped" is simply the next event-loop turn.
+            m_lastPresentRect = dirty.isNull() ? QRect(0, 0, kPanelW, kPanelH) : dirty;
+            { QPainter p(&g_qtfb->img); p.setClipRect(m_lastPresentRect); paint(&p); }
+            g_qtfb->send(kQtfbUpdate, 1, m_lastPresentRect.x(), m_lastPresentRect.y(),
+                         m_lastPresentRect.width(), m_lastPresentRect.height());
+            if (hadContent && m_bwFast && ++g_qtfb->contentPresents >= kQtfbFullEvery) {
+                g_qtfb->contentPresents = 0;
+                g_qtfb->send(kQtfbFullRefresh);   // the fast waveform leaves residue: clean it regularly
+            }
+            QTimer::singleShot(0, this, [this]{ onFrameSwapped(); });
+        } else if (regional && dirty != QRect(0, 0, kPanelW, kPanelH)) {
             m_lastPresentRect = dirty;
             qCDebug(lcEngine, "[t][gui] present dirty=%dx%d@%d,%d", dirty.width(), dirty.height(),
                     dirty.x(), dirty.y());
@@ -3151,6 +3235,7 @@ private:
         if (m_exiting) return;                            // draining for exit: no re-present
         if (m_hasPending || m_dirty) presentNext();   // newer frame or a chrome change queued -> present it
     }
+    static const int kQtfbFullEvery = 6;         // AppLoad window, B&W fast mode: full refresh every N content presents
     static const int kFallbackMs = 2500;         // release even if frameSwapped never fires (>= worst refresh)
     static const int kKbFlushMs = 120;           // coalesce keystrokes; one e-ink paint after typing pause
     int m_dwellMs = 200;                         // min present spacing, ms (RMWEB_PRESENT_DWELL overrides)
@@ -3252,6 +3337,7 @@ Q_SIGNALS:
 public Q_SLOTS:
     void run() {
         blockSigterm(true);   // TERM belongs to the GUI thread between presents, not here
+        if (g_qtfb) { runQtfb(); return; }
         int fd = openByName("Elan touch input");
         if (fd < 0) { qWarning("[touch] 'Elan touch input' node not found"); return; }
         // The grab is NOT optional: without it the epaper QPA's broken touch dispatch reaches
@@ -3318,6 +3404,46 @@ public Q_SLOTS:
         close(fd);
     }
 private:
+    // AppLoad window: finger and pen arrive as messages in framebuffer pixels. Follow one contact of
+    // each from press to release and classify both the same way, so the pen taps, swipes and holds
+    // like a finger. While the pen is down, fingers are ignored (a resting palm).
+    void runQtfb() {
+        struct Contact { bool down = false; int id = 0, x0 = 0, y0 = 0, x = 0, y = 0; gint64 downUs = 0; };
+        Contact finger, pen;
+        qInfo("[touch] reading finger and pen from the AppLoad window");
+        while (!m_stop.load()) {
+            struct pollfd pfd { g_qtfb->sock, POLLIN, 0 };
+            if (poll(&pfd, 1, 200) <= 0) continue;
+            QtfbServerMsg m{};
+            const ssize_t n = recv(g_qtfb->sock, &m, sizeof m, 0);
+            if (n < 0 && (errno == EAGAIN || errno == EINTR)) continue;
+            if (n <= 0) {
+                qInfo("[qtfb] window closed — leaving");
+                kill(getpid(), SIGTERM);   // the clean-exit path (this thread blocks TERM, the GUI thread takes it)
+                return;
+            }
+            if (m.type != kQtfbUserInput) continue;
+            const auto &in = m.input;
+            const bool isPen = in.inputType >= kQtfbPenPress && in.inputType <= kQtfbPenUpdate;
+            if (!isPen && (in.inputType < kQtfbTouchPress || in.inputType > kQtfbTouchUpdate)) continue;   // keys
+            if (!isPen && pen.down) continue;
+            Contact &c = isPen ? pen : finger;
+            const int phase = in.inputType & 0x0f;   // 0 press, 1 release, 2 move
+            const int x = std::clamp(in.x, 0, kPanelW - 1), y = std::clamp(in.y, 0, kPanelH - 1);
+            if (phase == 0 && !c.down) {
+                if (isPen) finger.down = false;
+                c = { true, in.devId, x, y, x, y, g_get_monotonic_time() };
+            } else if (c.down && in.devId == c.id) {
+                if (phase == 2) { c.x = x; c.y = y; }
+                else if (phase == 1) {   // the release position can be (0,0) outside the window: use the last move
+                    c.down = false;
+                    // A finger drag starting in the top 100 px summons AppLoad's window bar: not a page turn.
+                    if (!isPen && c.y0 < 100 && c.y - c.y0 > 40) continue;
+                    emitGesture(c.x - c.x0, c.y - c.y0, c.x, c.y, c.downUs, isPen);
+                }
+            }
+        }
+    }
     static int openByName(const char *want) {
         DIR *dir = opendir("/dev/input");
         if (!dir) return -1;
@@ -3336,7 +3462,8 @@ private:
     }
     // Classify the finished contact (gesture.h) and dispatch: a tap/long-press goes to the tap router
     // in main(), a swipe turns the page. Each path is independently debounced.
-    void emitGesture(int dx, int dy, int x, int y, gint64 downUs) {
+    // isPen: the refresh-noise guard is for the capacitive digitizer only — a pen contact is never phantom.
+    void emitGesture(int dx, int dy, int x, int y, gint64 downUs, bool isPen = false) {
         const gint64 now = g_get_monotonic_time();
         const int dwellMs = static_cast<int>((now - downUs) / 1000);
         const bool editing = g_urlEditing.load(std::memory_order_acquire);
@@ -3346,12 +3473,12 @@ private:
             const gint64 tapDebounceUs = editing ? 40000 : 250000;
             if (m_lastTapUs && now - m_lastTapUs < tapDebounceUs) return;
             // Phantom-touch guard during e-ink refresh — never while typing.
-            if (!editing && touchGuarded()) {
+            if (!editing && !isPen && touchGuarded()) {
                 qCDebug(lcEngine, "[touch] dropped (refresh guard)");
                 return;
             }
             m_lastTapUs = now;
-            qCDebug(lcEngine, "[touch] tap @ %d,%d%s", x, y, editing ? " (kb)" : "");
+            qCDebug(lcEngine, "[touch] %s tap @ %d,%d%s", isPen ? "pen" : "finger", x, y, editing ? " (kb)" : "");
             Q_EMIT tap(x, y);
             return;
         }
@@ -3359,7 +3486,7 @@ private:
         case Gesture::SwipeDown:
             if (editing) return;                                         // ignore page swipes over keyboard
             if (m_lastSwipeUs && now - m_lastSwipeUs < 800000) return;   // <=1 turn / 0.8 s
-            if (touchGuarded()) { qCDebug(lcEngine, "[touch] dropped (refresh guard)"); return; }
+            if (!isPen && touchGuarded()) { qCDebug(lcEngine, "[touch] dropped (refresh guard)"); return; }
             m_lastSwipeUs = now;
             if (dy < 0) { qCDebug(lcEngine, "[touch] swipe up -> next");   Q_EMIT swipe(+1); }
             else        { qCDebug(lcEngine, "[touch] swipe down -> prev"); Q_EMIT swipe(-1); }
@@ -3367,7 +3494,7 @@ private:
         case Gesture::LongPress:
             if (editing) return;                                         // no peeking while the keyboard is up
             if (m_lastTapUs && now - m_lastTapUs < 250000) return;       // same anti-double as a tap
-            if (touchGuarded()) { qCDebug(lcEngine, "[touch] dropped (refresh guard)"); return; }
+            if (!isPen && touchGuarded()) { qCDebug(lcEngine, "[touch] dropped (refresh guard)"); return; }
             m_lastTapUs = now;
             qCDebug(lcEngine, "[touch] long-press @ %d,%d", x, y);
             Q_EMIT longPress(x, y);
@@ -3549,6 +3676,11 @@ int main(int argc, char **argv) {
         const QSize s = scr->size();
         if (s.width() > 200 && s.height() > 200) { kPanelW = s.width(); kPanelH = s.height(); }
     }
+    if (const char *key = getenv("QTFB_KEY"); key && *key) {
+        // Launched as an AppLoad window. Never fall back to full screen: xochitl owns the panel.
+        if (!qtfbConnect(key)) return 4;
+        kPanelW = g_qtfb->img.width(); kPanelH = g_qtfb->img.height();
+    }
     kPhysW = kPanelW; kPhysH = kPanelH;   // RMWEB_PANEL below fakes the UI size, not the hardware
     // Dev override: RMWEB_PANEL=WxH fakes the panel geometry (e.g. 954x1696 to dry-run the
     // Paper Pro Move UI on a Paper Pro). Applied AFTER the QPA probe so it always wins;
@@ -3601,6 +3733,12 @@ int main(int argc, char **argv) {
         });
     } else {
         // --- display mode: paint frames into a full-screen QtQuick item (epaper QPA) ---
+        WpeView *view = nullptr;
+        QQuickWindow *win = nullptr;
+        if (g_qtfb) {   // no Qt window: presentNext paints the item into the shared framebuffer
+            view = new WpeView;
+            view->setSize(QSizeF(kPanelW, kPanelH));
+        } else {
         qmlRegisterType<WpeView>("rmweb", 1, 0, "WpeView");
         auto *qmlEngine = new QQmlEngine(&app);
         // No "engine" context property: the chrome is C++ (B2), and kQml doesn't reference engine.
@@ -3619,10 +3757,11 @@ int main(int argc, char **argv) {
             return 2;
         }
         QObject *root = comp->create();
-        auto *view = root ? root->findChild<WpeView*>("view") : nullptr;
+        view = root ? root->findChild<WpeView*>("view") : nullptr;
         if (!view) { qWarning() << "[qml] WpeView not found"; return 3; }
         root->setParent(qmlEngine);   // engine owns the QML tree -> well-defined teardown order
-        auto *win = qobject_cast<QQuickWindow*>(root);
+        win = qobject_cast<QQuickWindow*>(root);
+        }
         QObject::connect(&engine, &WpeEngine::frameReady, view,
                          [view](const QImage &img, int frame, const QRect &dirty) {
             const gint64 t = g_get_monotonic_time();

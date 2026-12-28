@@ -50,6 +50,8 @@ Iconography
 
 Device-side integration (not shipped, documented only)
 ------------------------------------------------------
+* AppLoad window mode and scripts/stage-from-release.sh are adapted from
+  snydersaurus/rmweb (https://github.com/snydersaurus/rmweb) — MIT.
 * XOVI + AppLoad by asivery (https://github.com/asivery) — used on-device to
   place rmweb in the stock launcher. See docs/install.md for versions.
 

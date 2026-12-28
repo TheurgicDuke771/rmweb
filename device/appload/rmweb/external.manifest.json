@@ -2,7 +2,7 @@
   "name": "rmweb",
   "application": "/home/root/rmweb/appload-entry.sh",
   "workingDirectory": "/home/root/rmweb",
-  "qtfb": false,
+  "qtfb": true,
   "aspectRatio": "original",
-  "disablesWindowedMode": true
+  "disablesWindowedMode": false
 }

@@ -42,6 +42,12 @@ Then install that file as above. The libraries go into rmweb's own `lib/`; the s
 To check the result before installing, copy the tablet's `/usr/lib` and `/lib` to the computer and run
 `./scripts/check-bundle-libs.py <unpacked bundle> --system <copy of /usr/lib> --system <copy of /lib>`.
 
+### Rebuild only the app
+
+`scripts/stage-from-release.sh <release.tar.gz> <wpewebkit-2.48.5.tar.xz>` prepares WebKit's headers and the
+release's libraries, so `scripts/build-wpeqt.sh` can compile the app without building WebKit (needs the
+`rmweb-sdk` image). Package it with `RMWEB_APP=build/rmweb-wpeqt scripts/repack-release.sh <release.tar.gz>`.
+
 ## Build + deploy from source (dev host)
 
 Prereqs: a `linux/arm64` Docker engine (on macOS: colima + docker-buildx) and the reMarkable Yocto
@@ -64,7 +70,11 @@ ssh root@10.11.99.1 '/home/root/rmweb/install.sh'
 - From the device shell:  `/home/root/rmweb/rmweb [URL]`
 - From the home screen:    tap the **rmweb** icon in the AppLoad launcher (requires XOVI + AppLoad; see below).
 
-The browser takes over the screen (xochitl is stopped). Tap the **⏻** button at the right of the toolbar
+**From the icon**, rmweb opens as an AppLoad window, like KOReader: xochitl keeps running, finger and pen
+both work, and quitting (⏻ twice, or AppLoad's own X) just closes the window. PDF/EPUB downloads show up
+in the library after xochitl's next start.
+
+**From the shell**, the browser takes over the screen (xochitl is stopped), finger only. Tap the **⏻** button at the right of the toolbar
 to quit - xochitl (your normal reMarkable UI) comes back automatically, WITH XOVI/AppLoad if they were
 running. xochitl is restored on exit, crash, or a caught signal (the launcher traps EXIT/TERM/INT/HUP).
 The one exception: SIGKILL (`kill -9`) to the launcher itself cannot be trapped - xochitl then stays
