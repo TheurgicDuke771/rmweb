@@ -1,0 +1,37 @@
+; Open web links tapped in a PDF (xochitl's own reader) in rmweb.
+; xochitl leaves web links out when it reads a page: only links to other pages work. So on a tap that hit no
+; page link, ask bin/pdf-link whether the PDF has a web link there.
+; Goes to /home/root/xovi/exthome/qt-resource-rebuilder/. Needs AppLoad and qt-command-executor.
+; Checked against OS 3.29.1.0.
+; Note: no two slashes in a row inside strings or patterns below, qmldiff takes them for a comment.
+AFFECT /qml/device/view/documentview/SceneViewGestures.qml
+    IMPORT net.asivery.AppLoad 1.0
+    IMPORT net.asivery.CommandExecutor 1.0
+    TRAVERSE TouchArea#touchArea
+        LOCATE AFTER ALL
+        INSERT {
+            AsyncCommandExecutor {
+                id: rmwebLookup
+                command: "/home/root/rmweb/bin/pdf-link"
+                onStdOutAvailable: (output) => {
+                    const url = String(output).trim();
+                    if (url) AppLoadLauncher.launchApplication("external::rmweb", [url], {}, false);
+                }
+            }
+            Connections {
+                property bool pageLink: false
+                target: touchClick
+                function onPress(pos) { pageLink = touchClick.linkPressed; }
+                function onClick(pos) {
+                    if (pageLink || rmwebLookup.running || !controller || !tileManager || !view.document || view.notePage) return;
+                    const page = controller.primaryContentRect;
+                    const at = tileManager.viewToScene(pos);
+                    if (!(page.width > 0 && page.height > 0)) return;
+                    rmwebLookup.arguments = [view.document.id, view.document.idForPage(view.page),
+                                             String((at.x - page.x) / page.width), String((at.y - page.y) / page.height)];
+                    rmwebLookup.running = true;
+                }
+            }
+        }
+    END TRAVERSE
+END AFFECT

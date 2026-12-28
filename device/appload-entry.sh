@@ -15,9 +15,15 @@ for f in /proc/$$/fd/*; do
   esac
 done
 R="${RMWEB_ROOT:-/home/root/rmweb}"
+# A link tapped in a PDF arrives as the first argument (device/xochitl/rmweb-links.qmd). It is untrusted:
+# take one http(s) address and nothing else (rmweb's second argument would be a file to write).
+case "${1:-}" in
+  [Hh][Tt][Tt][Pp]://?*|[Hh][Tt][Tt][Pp][Ss]://?*) set -- "$1" ;;
+  *) set -- ;;
+esac
 if command -v systemd-run >/dev/null 2>&1; then
-  exec systemd-run --unit=rmweb-appload --scope --quiet "$R/rmweb"
+  exec systemd-run --unit=rmweb-appload --scope --quiet "$R/rmweb" "$@"
 fi
 # Fallback without systemd-run: run directly — xochitl's stop will kill us, but the
 # launcher's TERM trap still restarts xochitl, so the device never strands on a blank panel.
-exec "$R/rmweb"
+exec "$R/rmweb" "$@"

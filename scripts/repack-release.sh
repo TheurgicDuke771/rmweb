@@ -17,7 +17,9 @@ scripts/compat-libs.sh "$W"
 if [ -n "${RMWEB_APP:-}" ]; then
   cp "$RMWEB_APP" "$W/bin/rmweb-wpeqt"; chmod 755 "$W/bin/rmweb-wpeqt"
   cp device/rmweb device/rmweb-env.sh device/install.sh device/appload-entry.sh "$W/"
-  cp -R device/appload "$W/"
+  cp -R device/appload device/xochitl "$W/"
+  if [ -f build/pdf-link ]; then cp build/pdf-link "$W/bin/"; chmod 755 "$W/bin/pdf-link"
+  else echo "[repack] WARN: build/pdf-link missing (scripts/build-pdf-link.sh): web links in PDFs will not open" >&2; fi
 fi
 cp LICENSE NOTICE "$W/"
 VER="$(cat "$W/VERSION")$SUF"; echo "$VER" > "$W/VERSION"

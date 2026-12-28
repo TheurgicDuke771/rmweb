@@ -117,4 +117,14 @@ if [ -d /proc/self/fd ] && [ ! -e /tmp/epd.lock ]; then   # needs Linux; never t
   nowant "epd.lock"; want "/other"
 else echo "  skipped (no /proc)"; fi
 
+echo "case 14: the AppLoad entry passes on one web address and nothing else"
+setup
+make_stub systemd-run 'for a in "$@"; do echo "arg=<$a>" >> "'"$STUBLOG"'"; done'
+entry() { : > "$STUBLOG"; PATH="$STUBS:$PATH" RMWEB_ROOT="$R" sh "$ROOT_REPO/device/appload-entry.sh" "$@"; }
+entry 'https://example.com/a?b=1&c=$(touch x);d' /tmp/evil
+want 'arg=<https://example.com/a?b=1&c=$(touch x);d>'; nowant "evil"
+entry 'file:///etc/passwd'; nowant "passwd"; want "arg=<$R/rmweb>"
+entry '--user'; nowant "arg=<--user>"
+entry; want "arg=<$R/rmweb>"; nowant "arg=<>"
+
 if [ "$fails" = 0 ]; then echo "launcher_test: OK"; else echo "launcher_test: $fails FAIL"; exit 1; fi
