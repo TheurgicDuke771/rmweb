@@ -27,6 +27,21 @@ above. The user profile lives in `/home/root/.rmweb` and survives the reinstall 
 kept in the app dir, is lost). To build the archive yourself instead:
 `./scripts/build-wpeqt.sh && ./scripts/package.sh`, then the same two steps with `dist/rmweb-0.9.7.tar.gz`.
 
+### OS 3.29
+
+The published v0.9.7 archive does not start on OS 3.29 (`libicudata.so.74: cannot open shared object
+file`, [issue #5](https://github.com/exp78/rmweb/issues/5)): that release replaced ICU 74 and
+`libxml2.so.2` with newer, incompatible versions. Do not symlink the new files to the old names.
+Repack the archive with the missing libraries instead (no SDK or Docker, about a minute):
+
+```sh
+./scripts/repack-release.sh rmweb-0.9.7.tar.gz     # writes dist/rmweb-0.9.7+os3.29.tar.gz
+```
+
+Then install that file as above. The libraries go into rmweb's own `lib/`; the system's stay untouched.
+To check the result before installing, copy the tablet's `/usr/lib` and `/lib` to the computer and run
+`./scripts/check-bundle-libs.py <unpacked bundle> --system <copy of /usr/lib> --system <copy of /lib>`.
+
 ## Build + deploy from source (dev host)
 
 Prereqs: a `linux/arm64` Docker engine (on macOS: colima + docker-buildx) and the reMarkable Yocto

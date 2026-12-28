@@ -3,8 +3,8 @@ set -euo pipefail
 # Assemble the WPE runtime bundle and deploy it to /home/root/rmweb on the Paper Pro.
 # Ships our built .so (+ sqlite3/webp pulled from the SDK sysroot, which the device runtime
 # lacks), the Mesa software-GL drivers, the WPE subprocess helpers, and WebKit resources +
-# injected-bundle. The other ~24 deps (glib, icu, cairo, freetype, harfbuzz, openssl, libxml2,
-# png/jpeg, ...) are reused from the device.
+# injected-bundle, plus ICU 74 + libxml2.so.2 (scripts/compat-libs.sh). The other deps (glib, cairo,
+# freetype, harfbuzz, openssl, png/jpeg, ...) are reused from the device.
 cd "$(dirname "$0")/.."
 [ -f .env ] && . ./.env || true
 HOST="${REMARKABLE_HOST:-10.11.99.1}"; DUSER="${REMARKABLE_USER:-${DEVICE_USER:-root}}"   # REMARKABLE_USER (.env) is canonical; DEVICE_USER = legacy fallback
@@ -18,7 +18,7 @@ cp -a "$M"/lib/dri/*.so             "$B/lib/dri/"                    2>/dev/null
 # llvmpipe: multi-core + SIMD-JIT software rasterizer — ~64x faster page compositing than softpipe
 # (fixes the ~6 s page turn; see the six-second-render memory). Replace the softpipe swrast driver with
 # the llvm-enabled build, and bundle libLLVM + only the deps the device lacks (libz3/tinfo/edit/bsd/md).
-# libxml2/ICU are NOT bundled (device provides libxml2). Run with GALLIUM_DRIVER=llvmpipe.
+# Run with GALLIUM_DRIVER=llvmpipe.
 if [ -f build/stage-mesa-llvm/usr/lib/dri/swrast_dri.so ]; then
   cp -a build/stage-mesa-llvm/usr/lib/dri/swrast_dri.so "$B/lib/dri/swrast_dri.so"
   # Copy each lib individually so a missing one WARNs loudly instead of aborting the bundle under `set -e`
@@ -48,6 +48,9 @@ chmod +x "$B/rmweb" "$B/install.sh" "$B/appload-entry.sh"
 cp VERSION "$B/VERSION"   # single source of truth: the repo-root VERSION file
 [ -d device/appload ] && cp -a device/appload "$B/"
 [ -f device/icon.svg ] && cp -a device/icon.svg "$B/"
+# ICU 74 + libxml2.so.2: OS 3.29 has only newer, incompatible versions (issue #5).
+./scripts/compat-libs.sh "$B"
+cp LICENSE NOTICE "$B/"
 
 # rpath for the bundled runtime: the app's RUNPATH ($ORIGIN/../lib) covers only its DIRECT deps —
 # transitive deps of the bundled .so (libsoup/libwebp/... pulled in by libWPEWebKit) resolve via each
