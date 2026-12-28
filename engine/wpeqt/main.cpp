@@ -501,6 +501,7 @@ Q_SIGNALS:
     void canGoBack(bool ok);               // toolbar Back button enabled-state
     void canGoForward(bool ok);            // toolbar Forward button enabled-state
     void loadProgressChanged(double fraction);     // 0..1 estimated load progress
+    void loadFilesChanged(int done, int total);    // files (page, scripts, styles, pictures) of this load
     void loadingChanged(bool loading);
     void readerModeChanged(bool on);               // reader view applied/cleared -> toolbar button state
     void readerableChanged(bool can);              // current page looks like an article -> enable Reader
@@ -1286,21 +1287,10 @@ public Q_SLOTS:
                 "if(!f||!f.isConnected)return 'gone';"
                 "try{f.focus();}catch(e){}"
                 "var ok=false,ty=(f.type||'').toLowerCase();"
-                // PASSWORD: this port never re-renders the control after a late programmatic set
-                // (value updates, pixels don't — neither setter nor execCommand nor blur/display
-                // nudges help). Swap in a CLONE whose value ATTRIBUTE is the new text: a fresh
-                // renderer paints the bullets from the attribute. Direct on-element listeners are
-                // lost (delegated/framework listeners at root survive); re-stash the clone.
-                "if(ty==='password'){f.setAttribute('value',txt);"
-                "var c=f.cloneNode(true);f.replaceWith(c);window.__rmwebField=c;f=c;"
-                "try{f.focus();}catch(e){}"
-                "f.dispatchEvent(new Event('input',{bubbles:true}));ok=true;"
-                // ...and even the clone doesn't self-damage — force a FULL-viewport repaint with a
-                // transient ~invisible veil (alpha 0.01 still paints; removed after one composite).
-                "var o=document.createElement('div');"
-                "o.style.cssText='position:fixed;top:0;left:0;width:100vw;height:100vh;background:rgba(0,0,0,0.01);z-index:2147483647;pointer-events:none';"
-                "document.body.appendChild(o);setTimeout(function(){o.remove();},800);}"
-                "else if(f.isContentEditable){f.textContent=txt;f.dispatchEvent(new Event('input',{bubbles:true}));ok=true;}"
+                // Edit the element in place, passwords too: a page's framework (React) knows the field by its
+                // own node, so text put into a replacement node never reaches the page (theverge.com signed in
+                // with an empty password).
+                "if(f.isContentEditable){f.textContent=txt;f.dispatchEvent(new Event('input',{bubbles:true}));ok=true;}"
                 "else{try{f.select();ok=document.execCommand('insertText',false,txt);}catch(e){}"
                 // Fallback: NATIVE value setter (React & co. register a real edit).
                 "if(!ok){var p=f.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;"
@@ -2208,6 +2198,15 @@ private:
 
     // Tell the page's kStillGifs script which images are GIFs, whatever their address looks like.
     static void onResource(WebKitWebView *, WebKitWebResource *res, WebKitURIRequest *, gpointer data) {
+        auto *engine = static_cast<WpeEngine*>(data);
+        Q_EMIT engine->loadFilesChanged(engine->m_filesDone, ++engine->m_filesTotal);
+        g_object_set_data(G_OBJECT(res), "rmweb-load", GUINT_TO_POINTER(engine->m_filesGen));
+        // "finished" comes for failed files too.
+        g_signal_connect(res, "finished", G_CALLBACK(+[](WebKitWebResource *res, gpointer data) {
+            auto *self = static_cast<WpeEngine*>(data);
+            if (GPOINTER_TO_UINT(g_object_get_data(G_OBJECT(res), "rmweb-load")) != self->m_filesGen) return;
+            Q_EMIT self->loadFilesChanged(++self->m_filesDone, self->m_filesTotal);
+        }), data);
         g_signal_connect(res, "notify::response", G_CALLBACK(+[](WebKitWebResource *res, GParamSpec *, gpointer data) {
             auto *self = static_cast<WpeEngine*>(data);
             WebKitURIResponse *resp = webkit_web_resource_get_response(res);
@@ -2224,6 +2223,7 @@ private:
         auto *self = static_cast<WpeEngine*>(data);
         if (ev == WEBKIT_LOAD_STARTED) {
             self->m_loadGen++;                          // invalidate any pending render-check from a prior load
+            self->m_filesGen++; self->m_filesDone = self->m_filesTotal = 0;
             self->m_loadInProgress = true;              // the blank-check re-arms while this is true
             self->m_loadNavPasses = 0;                  // bounded in-flight nav budget (see the guard)
             self->m_renderFailedState = false;
@@ -2649,6 +2649,8 @@ private:
     int m_lastNonWhite = 9999; // non-white grid samples in the latest frame (low => ~blank => render failed)
     bool m_renderFailedState = false; // currently flagged blank (so a later content frame can auto-clear it)
     int m_reloadAttempts = 0; // WebProcess-crash auto-reload budget (reset on a successful load)
+    unsigned m_filesGen = 1;         // which load a file belongs to; late files of the last page don't count
+    int m_filesDone = 0, m_filesTotal = 0;
     bool m_loadInProgress = false;   // LOAD_STARTED..FINISHED/failed — the blank-check re-arms while true
     int m_loadNavPasses = 0;         // same-URL navs allowed while a load is in flight (bounded guard)
     bool m_expectUserNav = false;    // UI-initiated navigation (reload/Go) — exempt from the auto-refresh guard
@@ -2897,9 +2899,14 @@ public:
         else if (m_rendering && !m_renderFailed)     drawRenderingBadge(p, w);
         if (!m_notice.isEmpty())                 drawNoticeToast(p, w);   // toast overlays content, not chrome
         if (m_readProgress >= 0.0 && !m_editing) drawReadProgress(p, w, h);  // bottom edge, even in reader-fullscreen
-        if (!m_chromeOn && !m_editing) return;  // reader-fullscreen: hide chrome (an open keyboard
-                                                //  — e.g. a tapped form field — still needs the bar)
-        drawChromeBar(p, w);
+        const bool bar = m_chromeOn || m_editing;   // reader-fullscreen: hide chrome (an open keyboard
+        if (bar) drawChromeBar(p, w);               //  — e.g. a tapped form field — still needs the bar)
+        if (m_loading || m_loadTail) {              // load progress: the toolbar's lower edge, or the top edge
+            const qreal y = bar ? kBarH() - kLoadBarH : 0;
+            p->fillRect(QRectF(0, y, w, kLoadBarH), Qt::white);
+            p->fillRect(QRectF(0, y + kLoadBarH - 3, w, 3), Qt::black);
+            p->fillRect(QRectF(0, y, w * m_loadProgress, kLoadBarH), Qt::black);
+        }
         if (m_editing) drawKeyboard(p, w, h); // URL keyboard only while editing
     }
     // Hit-test a tap against the chrome bar (panel px); returns the control, or None (off / below the bar).
@@ -3228,10 +3235,32 @@ public Q_SLOTS:
     void setEpaperRefresh(EpaperRefresh *e) { m_epd = e; }
     void setCanBack(bool v)        { if (v != m_canBack)  { m_canBack  = v; scheduleDirty(barZone()); } }
     void setCanFwd(bool v)         { if (v != m_canFwd)   { m_canFwd   = v; scheduleDirty(barZone()); } }
-    void setLoading(bool v)        { if (v != m_loading)  { m_loading  = v; if (v) m_loadProgress = 0.0; scheduleDirty(barZone() | pillZone()); } }
-    void setLoadProgress(double p) {                       // throttle repaints to ~10% steps (limit e-ink flicker)
-        const bool step = int(p * 10) != int(m_loadProgress * 10);
-        m_loadProgress = p; if (step && m_loading) scheduleDirty(pillZone());
+    void setLoading(bool v) {
+        if (v == m_loading) return;
+        m_loading = v;
+        if (v) { m_loadEstimate = m_loadProgress = 0.0; m_filesDone = m_filesTotal = 0; }
+        // Pictures and scripts a page asks for late keep the bar up a while longer.
+        m_loadTail = !v && m_filesDone < m_filesTotal;
+        const int gen = ++m_loadBarGen;
+        if (m_loadTail) QTimer::singleShot(kLoadTailMs, this, [this, gen] { if (gen == m_loadBarGen) endLoadTail(); });
+        scheduleDirty(barZone() | pillZone());
+    }
+    void setLoadProgress(double p) { m_loadEstimate = p; updateLoadBar(); }
+    void setLoadFiles(int done, int total) {
+        m_filesDone = done; m_filesTotal = total;
+        if (m_loadTail && done >= total) endLoadTail();
+        else updateLoadBar();
+    }
+    void endLoadTail() { if (m_loadTail) { m_loadTail = false; scheduleDirty(barZone(), /*guardTouch=*/false); } }
+    // Half WebKit's own estimate (bytes), half files done of files asked for; never goes backwards.
+    // Repaints in 5% steps to keep the panel calm.
+    void updateLoadBar() {
+        if (!m_loading && !m_loadTail) return;
+        const double files = m_filesTotal > 0 ? double(m_filesDone) / m_filesTotal : 0.0;
+        const double p = qBound(m_loadProgress, 0.5 * m_loadEstimate + 0.5 * files, 0.99);
+        const bool step = int(p * 20) != int(m_loadProgress * 20);
+        m_loadProgress = p;
+        if (step) scheduleDirty(m_loading ? barZone() | pillZone() : barZone(), /*guardTouch=*/false);
     }
     void setRenderFailed(bool v)   { if (v != m_renderFailed) { m_renderFailed = v; markDirtyAll(); schedule(); } }   // white-out is full-screen
     void setTlsState(int s)        { if (s != m_tlsState) { m_tlsState = s; scheduleDirty(barZone()); } }   // 0 none, 1 https, 2 https+cert errors
@@ -3311,8 +3340,8 @@ private:
     void drawLoadingBadge(QPainter *p, qreal w) const {
         // Sub-10% the number is noise (estimated progress starts coarse) — a plain "Loading…" reads better.
         const int pct = int(m_loadProgress * 100);
-        const QString lbl = pct < 10 ? QStringLiteral("Loading…")
-                                     : QStringLiteral("Loading %1%").arg(pct);
+        QString lbl = pct < 10 ? QStringLiteral("Loading…") : QStringLiteral("Loading %1%").arg(pct);
+        if (m_filesTotal > 1) lbl += QStringLiteral(" · %1 of %2 files").arg(m_filesDone).arg(m_filesTotal);
         const qreal iconW = 34, gap = 18, stopW = 34, stopGap = 18;
         QRectF pill = drawTextPill(p, w, lbl, iconW + gap, stopGap + stopW);
         // Hourglass icon (lucide/hourglass, same family as the chrome icons) in the pill's left padding.
@@ -3825,7 +3854,13 @@ private:
     bool m_chromeOn = true, m_canBack = false, m_canFwd = false, m_loading = false;
     Hit m_pressed = None;                // chrome button currently flashing its pressed state
     int m_tlsState = 0;                  // 0 = http/none, 1 = https ok, 2 = https with cert errors
-    qreal m_loadProgress = 0.0;          // 0..1 estimated load progress (drives the loading badge)
+    qreal m_loadProgress = 0.0;          // 0..1 shown load progress (bar and badge)
+    double m_loadEstimate = 0.0;         // WebKit's own estimate
+    int m_filesDone = 0, m_filesTotal = 0;
+    bool m_loadTail = false;             // load finished, files still arriving: the bar stays
+    int m_loadBarGen = 0;
+    static const int kLoadTailMs = 20000;   // some pages never stop asking for files
+    static const int kLoadBarH = 14;
     bool m_renderFailed = false;         // load finished but the page is ~blank (heavy SPA) -> show a notice
     bool m_rendering = false;            // load finished, page compositing on llvmpipe -> show "Rendering…" badge
     bool m_readerMode = false, m_readerable = false;
@@ -4332,6 +4367,7 @@ int main(int argc, char **argv) {
             view->setLoading(on);
         }, Qt::QueuedConnection);
         QObject::connect(&engine, &WpeEngine::loadProgressChanged, view, &WpeView::setLoadProgress);
+        QObject::connect(&engine, &WpeEngine::loadFilesChanged, view, &WpeView::setLoadFiles);
         QObject::connect(&engine, &WpeEngine::urlChanged,     view, &WpeView::setAddr);
         QObject::connect(&engine, &WpeEngine::readerModeChanged, view, &WpeView::setReaderMode);
         QObject::connect(&engine, &WpeEngine::readerableChanged, view, &WpeView::setReaderable);
