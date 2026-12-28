@@ -220,6 +220,10 @@ static volatile sig_atomic_t g_termDraining = 0;   // the clean exit is underway
                                                    // drainForExit runs on the GUI thread and can be
                                                    // re-entered only via a second event source)
 static std::atomic<gint64> g_guiBeat{0};           // last GUI-loop heartbeat (watchdog food)
+// SIGUSR2: write a report on the open page to the log (WpeEngine::pageReport). Not SIGUSR1: JavaScriptCore uses it.
+static volatile sig_atomic_t g_reportRequested = 0;
+extern "C" void reportHandler(int) { g_reportRequested = 1; }
+
 extern "C" void termHandler(int) {
     // Second TERM (or TERM with no GUI to drain on, or TERM mid-drain) = force-exit NOW.
     if (!g_termDrainOk || g_termRequested || g_termDraining) std::_Exit(0);
@@ -239,6 +243,8 @@ static void blockSigterm(bool on) {
 // party content/CSS is kept, so articles still render. Compiled once at startup (see onFilterSaved).
 // The ignore-previous-rules entries let "confirm you are human" checks load: with their script blocked the page
 // stays blank (arstechnica.com) and the reader has no way to pass the check.
+// A site that keeps its own scripts on another domain needs an entry too (arstechnica.com: menus and the
+// sign-in dialog come from cdn.arstechnica.net; its ads and stats scripts there stay blocked).
 // The css-display-none rules then COLLAPSE the now-dead ad containers, so blocked ads leave no empty
 // boxes ("holes") on the page. Selectors are the generic EasyList-style containers (Google GPT/AdSense,
 // Yandex RTB — covers most RU news sites); keep the list short — every selector costs match time.
@@ -254,6 +260,9 @@ static const char *kBlockRules =
      "{\"trigger\":{\"url-filter\":\"^https://www[.]gstatic[.]com/recaptcha/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
      "{\"trigger\":{\"url-filter\":\"^https://www[.]recaptcha[.]net/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
      "{\"trigger\":{\"url-filter\":\"^https://([^/]+[.])?captcha-delivery[.]com/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+     "{\"trigger\":{\"url-filter\":\"^https://cdn[.]arstechnica[.]net/\",\"if-domain\":[\"*arstechnica.com\"]},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+     "{\"trigger\":{\"url-filter\":\"^https://cdn[.]arstechnica[.]net/.*/js/ads[.]\"},\"action\":{\"type\":\"block\"}},"
+     "{\"trigger\":{\"url-filter\":\"^https://cdn[.]arstechnica[.]net/.*/js/stats[.]\"},\"action\":{\"type\":\"block\"}},"
      "{\"trigger\":{\"url-filter\":\".*\"},\"action\":{\"type\":\"css-display-none\",\"selector\":"
        "\"ins.adsbygoogle,.adsbygoogle,div[id^='div-gpt-ad'],div[data-ad],.ad-slot,.adslot,"
        "iframe[id^='google_ads'],div[id^='yandex_rtb'],div[id^='adfox_'],.js-ad-slot,.advertising\"}}]";
@@ -284,6 +293,28 @@ static const char *kSiteCss =
     "*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;"
     "transition-duration:0s!important;transition-delay:0s!important;scroll-behavior:auto!important}";
 
+// WpeEngine::pageReport. Out here, and without a double quote in it, because moc misreads raw strings.
+static const char *kPageReport = R"JS((function(){
+  var out=[];function url(u){return String(u||'').replace(/[?#].*/,'').slice(0,140);}
+  function d(e){var r=e.getBoundingClientRect(),c=getComputedStyle(e);
+    return e.localName+(e.id?'#'+e.id:'')+(e.classList.length?'.'+[].slice.call(e.classList,0,5).join('.'):'')
+      +' ['+[r.x,r.y,r.width,r.height].map(Math.round)+'] '+c.display+' '+c.position+' z='+c.zIndex+' op='+c.opacity+' '+c.visibility
+      +(e.src?' src='+url(e.src):'')+' kids='+e.children.length;}
+  out.push('page '+url(location.href)+' '+innerWidth+'x'+innerHeight+' '+document.readyState);
+  (window.__rmwebErrors||[]).forEach(function(x){out.push('error '+x);});
+  [].slice.call(document.querySelectorAll('iframe'),0,12).forEach(function(e){out.push('frame '+d(e));});
+  [].slice.call(document.querySelectorAll('dialog,[role=dialog],[aria-modal]'),0,12).forEach(function(e){out.push('dialog '+d(e));});
+  [[.5,.5],[.5,.2]].forEach(function(p){document.elementsFromPoint(innerWidth*p[0],innerHeight*p[1]).slice(0,8)
+    .forEach(function(e){out.push('at '+p+' '+d(e));});});
+  [].slice.call(document.querySelectorAll('body *')).filter(function(e){var r=e.getBoundingClientRect();
+    return getComputedStyle(e).position==='fixed'&&r.width>innerWidth*.3;}).slice(0,15).forEach(function(e){out.push('fixed '+d(e));});
+  [].slice.call(document.querySelectorAll('a,button')).filter(function(e){return /^\s*(sign|log) ?in\s*$/i.test(e.textContent)
+    ||/sign ?in|log ?in/i.test(e.getAttribute('aria-label')||'');}).slice(0,4).forEach(function(e){var a=e.cloneNode(false);
+    out.push('signin '+d(e)+' '+a.outerHTML.replace(/[?#][^\x22\x27 ]*/g,'').slice(0,320));});
+  [].slice.call(document.scripts).filter(function(e){return e.src&&new URL(e.src).host!==location.host;}).slice(0,40)
+    .forEach(function(e){out.push('script '+url(e.src));});
+  return out.join('\n');})())JS";
+
 // Stand-ins for two things this WebKit build lacks and page scripts call without checking. An error there makes
 // React-based sites remove their whole page: www.newyorker.com went blank seconds after loading.
 //  - <video>/<audio>: built without media, so they are unknown elements with no play()/pause(). The stand-ins
@@ -291,6 +322,11 @@ static const char *kSiteCss =
 //  - cookieStore: the promise-based way to read cookies, here on top of document.cookie.
 // Runs before the page's own scripts, in the page's world. Off with RMWEB_SHIMS=0.
 static const char *kShims = R"JS((function(){
+  // The last script errors and files that failed to load (blocked ones too), for the page report.
+  var log=[];Object.defineProperty(window,'__rmwebErrors',{value:log});
+  function note(t){log.push(String(t).replace(/[?#]\S*/g,'').slice(0,160));if(log.length>25)log.shift();}
+  addEventListener('error',function(e){var t=e.target;note(t&&t!==window&&t.localName?'load '+t.localName+' '+(t.src||t.href||''):e.message);},true);
+  addEventListener('unhandledrejection',function(e){note('promise '+(e.reason&&e.reason.message||e.reason));});
   function add(o,k,v){if(!(k in o))Object.defineProperty(o,k,{value:v,writable:true,configurable:true});}
   if(!('HTMLMediaElement' in window)){
     var P=HTMLUnknownElement.prototype,none={length:0,start:function(){throw new RangeError('empty');},end:function(){throw new RangeError('empty');}};
@@ -1194,6 +1230,24 @@ public Q_SLOTS:
             Q_EMIT notice(on ? QStringLiteral("Bookmark added") : QStringLiteral("Bookmark removed"));
         });
     }
+    // What the open page is made of, for finding out why something does not show or react: errors, frames,
+    // whatever covers the middle of the screen, dialogs, and sign-in links. Structure only: no field contents,
+    // no page text, addresses without their query.
+    void pageReport() {
+        marshalToCtx([this] {
+            if (!m_view) return;
+            webkit_web_view_evaluate_javascript(m_view, kPageReport, -1, nullptr, nullptr, m_cancel,
+                +[](GObject *obj, GAsyncResult *res, gpointer) {
+                    bool cancelled; JSCValue *v = finishJsEval(obj, res, &cancelled);
+                    if (cancelled) return;
+                    char *c = v ? jsc_value_to_string(v) : nullptr;
+                    for (const QString &l : QString::fromUtf8(c ? c : "no answer").split(QLatin1Char('\n')))
+                        qInfo("[report] %s", qUtf8Printable(l));
+                    g_free(c); if (v) g_object_unref(v);
+                }, nullptr);
+        });
+    }
+
     void goBack()    { marshalToCtx([this] { if (m_view && webkit_web_view_can_go_back(m_view))    webkit_web_view_go_back(m_view); }); }
     void goForward() { marshalToCtx([this] { if (m_view && webkit_web_view_can_go_forward(m_view)) webkit_web_view_go_forward(m_view); }); }
     void reload()    { marshalToCtx([this] { m_expectUserNav = true; if (m_view) webkit_web_view_reload(m_view); }); }
@@ -4296,6 +4350,8 @@ int main(int argc, char **argv) {
     st.sa_flags = SA_RESTART;
     sigemptyset(&st.sa_mask);
     sigaction(SIGTERM, &st, nullptr);
+    st.sa_handler = reportHandler;
+    sigaction(SIGUSR2, &st, nullptr);
     QGuiApplication app(argc, argv);
     // Panel geometry from the QPA (epaper reports the real panel: 1620x2160 on the Paper Pro; the
     // Paper Pro Move differs) — BEFORE anything below uses kPanelW/kPanelH (engine ctor included).
@@ -4604,6 +4660,7 @@ int main(int argc, char **argv) {
         g_termDrainOk = 1;
         { auto *termPoll = new QTimer(&app);
           QObject::connect(termPoll, &QTimer::timeout, &app, [&engine, view]{
+              if (g_reportRequested) { g_reportRequested = 0; engine.pageReport(); }
               if (!g_termRequested || g_termDraining) return;
               g_termRequested = 0;
               qInfo("[exit] SIGTERM — draining panel, flushing profile, leaving");
