@@ -237,6 +237,8 @@ static void blockSigterm(bool on) {
 // WKContentRuleList (Safari/WebKit content-blocker JSON): drop third-party scripts/media/fonts — i.e. ads,
 // trackers, analytics, and other heavy cross-origin JS — so the interpreter-only JSC isn't swamped. First-
 // party content/CSS is kept, so articles still render. Compiled once at startup (see onFilterSaved).
+// The ignore-previous-rules entries let "confirm you are human" checks load: with their script blocked the page
+// stays blank (arstechnica.com) and the reader has no way to pass the check.
 // The css-display-none rules then COLLAPSE the now-dead ad containers, so blocked ads leave no empty
 // boxes ("holes") on the page. Selectors are the generic EasyList-style containers (Google GPT/AdSense,
 // Yandex RTB — covers most RU news sites); keep the list short — every selector costs match time.
@@ -245,6 +247,13 @@ static const char *kBlockRules =
        "\"action\":{\"type\":\"block\"}},"
      "{\"trigger\":{\"url-filter\":\".*\",\"resource-type\":[\"media\",\"font\"],\"load-type\":[\"third-party\"]},"
        "\"action\":{\"type\":\"block\"}},"
+     "{\"trigger\":{\"url-filter\":\"^https://([^/]+[.])?awswaf[.]com/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+     "{\"trigger\":{\"url-filter\":\"^https://challenges[.]cloudflare[.]com/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+     "{\"trigger\":{\"url-filter\":\"^https://([^/]+[.])?hcaptcha[.]com/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+     "{\"trigger\":{\"url-filter\":\"^https://www[.]google[.]com/recaptcha/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+     "{\"trigger\":{\"url-filter\":\"^https://www[.]gstatic[.]com/recaptcha/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+     "{\"trigger\":{\"url-filter\":\"^https://www[.]recaptcha[.]net/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
+     "{\"trigger\":{\"url-filter\":\"^https://([^/]+[.])?captcha-delivery[.]com/\"},\"action\":{\"type\":\"ignore-previous-rules\"}},"
      "{\"trigger\":{\"url-filter\":\".*\"},\"action\":{\"type\":\"css-display-none\",\"selector\":"
        "\"ins.adsbygoogle,.adsbygoogle,div[id^='div-gpt-ad'],div[data-ad],.ad-slot,.adslot,"
        "iframe[id^='google_ads'],div[id^='yandex_rtb'],div[id^='adfox_'],.js-ad-slot,.advertising\"}}]";
