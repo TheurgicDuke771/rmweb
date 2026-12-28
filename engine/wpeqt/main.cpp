@@ -1809,6 +1809,23 @@ private:
                 "sc.style.setProperty('height','auto','important');"
                 "sc.style.setProperty('max-height','none','important');}catch(e){}"
                 "used='untrap';se.scrollTop=y0+step;}}"
+                // A fixed step usually lands in the middle of a line, and the toolbar edge cuts that line in half.
+                // Find the text line crossing the top edge (below a sticky page header, if there is one) and
+                // back up to its start: at most one line, which the 8% overlap covers in both directions. Not on
+                // the last page, whose final line would then stay out of reach.
+                "try{var snap=0,edge=0,cv=document.createRange();"
+                "for(var pass=0;pass<2;pass++){var hd=0;"
+                "for(var e=document.elementFromPoint(innerWidth/2,edge+1);e;e=e.parentElement){"
+                "var ps=getComputedStyle(e).position;if(ps==='fixed'||ps==='sticky'){"
+                "var hb=e.getBoundingClientRect();if(hb.top<=edge&&hb.bottom<innerHeight*0.3)hd=hb.bottom;}}"
+                "if(hd>edge)edge=hd;else break;}"
+                "for(var fx=0.08;fx<0.95;fx+=0.12){var cr=document.caretRangeFromPoint(innerWidth*fx,edge+1);"
+                "var tn=cr&&cr.startContainer;if(!tn||tn.nodeType!==3||!tn.length)continue;"
+                "var off=Math.min(cr.startOffset,tn.length-1);cv.setStart(tn,off);cv.setEnd(tn,off+1);"
+                "var lr=cv.getBoundingClientRect();"
+                "if(lr.height>4&&lr.height<innerHeight*0.07&&lr.top<edge-1&&lr.bottom>edge+1)"
+                "snap=Math.max(snap,edge-lr.top);}"
+                "if(snap>0&&se.scrollTop>0&&se.scrollTop<se.scrollHeight-innerHeight-2)se.scrollTop-=Math.ceil(snap);}catch(e){}"
                 "var m=document.getElementById('__r');if(!m){m=document.createElement('span');m.id='__r';"
                 "m.style.cssText='position:fixed;left:-9999px;top:0';document.body.appendChild(m);}"
                 "m.textContent=((+m.textContent||0)+1);"
