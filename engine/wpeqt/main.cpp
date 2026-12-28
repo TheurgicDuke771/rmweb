@@ -622,6 +622,15 @@ public Q_SLOTS:
         qInfo("[t] view mapped=%d size=%dx%d @%.0fms", wpe_view_get_mapped(wpeView),
               wpe_view_get_width(wpeView), wpe_view_get_height(wpeView), msSince(m_startUs));
         if (qgetenv("RMWEB_GIF") != "1")
+            // One window: whatever a page wants to open in a new one opens here.
+            g_signal_connect(m_view, "create", G_CALLBACK(+[](WebKitWebView *v, WebKitNavigationAction *a, gpointer) -> WebKitWebView * {
+                if (webkit_navigation_action_is_user_gesture(a)) {
+                    WebKitURIRequest *r = webkit_navigation_action_get_request(a);
+                    const char *u = webkit_uri_request_get_uri(r);
+                    if (g_str_has_prefix(u, "https://") || g_str_has_prefix(u, "http://")) webkit_web_view_load_request(v, r);
+                }
+                return nullptr;
+            }), this);
             g_signal_connect(m_view, "resource-load-started", G_CALLBACK(&WpeEngine::onResource), this);
         g_signal_connect(m_view, "load-changed", G_CALLBACK(&WpeEngine::onLoadChanged), this);
         g_signal_connect(m_view, "notify::uri", G_CALLBACK(&WpeEngine::onUri), this);
@@ -1249,6 +1258,15 @@ public Q_SLOTS:
                 "var h=((f.autocomplete||'')+' '+(f.name||'')+' '+(f.id||'')+' '+(f.type||'')+' '+"
                 "(f.getAttribute('placeholder')||'')).replace(/\\s+/g,' ').slice(0,80);"
                 "return 'field\\n'+m+'\\n'+h+'\\n'+v;}"
+                // A tap is what a mouse click is to the page, on the very element under the finger: a link or
+                // button may do its work in a script ("Sign in" links that open a dialog). The browser's own
+                // action (following the link) comes with the click unless the page cancels it.
+                "function tap(e){"
+                "var o={bubbles:true,cancelable:true,composed:true,view:window,clientX:x,clientY:y,detail:1};"
+                "function ev(C,n,b){o.buttons=b;e.dispatchEvent(new C(n,o));}"
+                "var P=window.PointerEvent;o.pointerId=1;o.isPrimary=true;o.pointerType='mouse';"
+                "if(P)ev(P,'pointerdown',1);ev(MouseEvent,'mousedown',1);"
+                "if(P)ev(P,'pointerup',0);ev(MouseEvent,'mouseup',0);ev(MouseEvent,'click',0);}"
                 "function probe(e){"
                 "if(!e||!e.closest)return null;"
                 "var t=e,lb=t.closest('label');"
@@ -1269,14 +1287,17 @@ public Q_SLOTS:
                 // (PEEK returns earlier). The timeout clears it again: a FRAGMENT navigation never
                 // leaves the page, and a permanent outline there would be a smudge, not feedback.
                 "if(a){if(a.href){a.style.outline='4px solid #000';"
-                "setTimeout(function(){a.style.outline='';},1500);location.href=a.href;return 'link';}"
-                "try{a.click();return 'link';}catch(ex){}}"
+                "setTimeout(function(){a.style.outline='';},1500);"
+                "if(a.target)a.target='_self';}"   // one window: no new tabs
+                "tap(a.contains(e)?e:a);return 'link';}"
                 "var b=t.closest('[onclick],input[type=submit],input[type=button],input[type=reset],input[type=image]');"
-                "if(b){try{b.click();return 'link';}catch(ex){}}"
+                "if(b){tap(b);return 'link';}"
                 "}return null;}"
                 "for(var i=0;i<p.length;i++){"
                 "var r=probe(document.elementFromPoint(x+p[i][0],y+p[i][1]));"
                 "if(r)return r;}"
+                // Nothing recognisable: still a click for the page (a plain box with a script on it).
+                "var z=document.elementFromPoint(x,y);if(z&&!PEEK)tap(z);"
                 "return 'none';})(%d,%d)",
                 peek ? 1 : 0, cx, cy);
             qCDebug(lcEngine, "[link] probe panel=(%d,%d) css=(%d,%d) dpr=%.2f zoom=%.2f peek=%d", x, y, cx, cy, m_dpr, m_zoom, peek ? 1 : 0);
