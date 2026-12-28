@@ -245,13 +245,53 @@ static const char *kMobileUA =
 // transitions and smooth scrolling only smear the panel and burn render cycles for zero gain — kill them.
 // overflow-x must be `clip`, on body only: `hidden` on html and body made body a scroller of its own, so
 // page turns did nothing on sites with a fixed-height body (nytimes.com, newyorker.com).
+// Scrollbars are hidden: WebKit fades its overlay scrollbar for seconds after each scroll, recompositing the
+// whole page at up to 60 fps (rmweb draws its own reading-progress bar).
 // Toggle off with RMWEB_SITECSS=0 or the settings page.
 static const char *kSiteCss =
     "img,video,iframe,table,pre,figure,canvas{max-width:100%!important}"
     "img,video{height:auto!important}"
     "body{overflow-x:clip!important}"
+    "::-webkit-scrollbar{display:none!important}"
     "*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;"
     "transition-duration:0s!important;transition-delay:0s!important;scroll-behavior:auto!important}";
+
+// Animated GIFs shown as stills: every GIF frame makes WebKit recomposite the whole page in software, so one
+// sticky animated banner slows each page turn. A canvas holding the current frame is laid over the image
+// (cross-origin pixels cannot be exported into a new src), and the hidden image stops animating but keeps
+// its place in the layout. The canvas has no left/top, so it moves with the text; margins fix its offset.
+// Many sites serve GIFs from addresses without ".gif", so onResource reports them by type through
+// rmwebGif(url). Runs in its own script world: pages cannot see it. Off with RMWEB_GIF=1.
+static const char *kStillWorld = "rmweb";
+static const char *kStillGifs = R"JS((function(){
+  var still=new WeakMap(),gifs=new Set();
+  function place(i,c){
+    c.style.width=i.offsetWidth+'px';c.style.height=i.offsetHeight+'px';c.style.margin='0';
+    var a=i.getBoundingClientRect(),b=c.getBoundingClientRect();
+    c.style.marginLeft=(a.left-b.left)+'px';c.style.marginTop=(a.top-b.top)+'px';
+  }
+  var sizes=new ResizeObserver(function(es){es.forEach(function(e){var c=still.get(e.target);if(c)place(e.target,c);});});
+  function freeze(i){
+    var c=still.get(i),u=i.currentSrc||i.src;
+    if(!gifs.has(u)&&!/\.gif([?#]|$)/i.test(u)&&!/^data:image\/gif/i.test(u)||i.naturalWidth<32||!i.parentNode){
+      if(c){c.remove();still.delete(i);sizes.unobserve(i);i.style.removeProperty('visibility');}
+      return;
+    }
+    if(!c){c=document.createElement('canvas');c.setAttribute('data-rmweb-still','');still.set(i,c);}
+    try{
+      c.width=i.naturalWidth;c.height=i.naturalHeight;c.getContext('2d').drawImage(i,0,0);
+      var f=getComputedStyle(i);
+      c.style.cssText='position:absolute;pointer-events:none;object-fit:'+f.objectFit+';object-position:'+f.objectPosition;
+      i.after(c);place(i,c);sizes.observe(i);
+      i.style.setProperty('visibility','hidden','important');
+    }catch(x){c.remove();still.delete(i);}
+  }
+  document.addEventListener('load',function(e){if(e.target&&e.target.tagName==='IMG')freeze(e.target);},true);
+  window.rmwebGif=function(u){
+    gifs.add(u);
+    for(var i of document.images)if((i.currentSrc||i.src)===u&&i.complete&&!still.has(i))freeze(i);
+  };
+})();)JS";
 
 // --- Reader mode (Mozilla Readability, vendored under engine/wpeqt/reader) -------------------------------
 // On "Reader" we inject Readability.js + the glue below: it parses the article off a DOM *clone* (Readability
@@ -323,7 +363,9 @@ static const char *kReaderGlue = R"JS(
 (function(){
   try{
     if(typeof Readability!=='function') return 'noReadability';
-    var art=new Readability(document.cloneNode(true)).parse();
+    var doc=document.cloneNode(true);
+    doc.querySelectorAll('canvas[data-rmweb-still]').forEach(function(c){c.remove();});
+    var art=new Readability(doc).parse();
     if(!art||!art.content) return 'noarticle';
     function esc(s){return (s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');}
     var css="__CSS__";
@@ -433,6 +475,12 @@ public Q_SLOTS:
             webkit_user_style_sheet_unref(ss);
             m_siteCssOn = true;
         }
+        if (qgetenv("RMWEB_GIF") != "1") {
+            WebKitUserScript *us = webkit_user_script_new_for_world(kStillGifs, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, kStillWorld, nullptr, nullptr);
+            webkit_user_content_manager_add_script(m_ucm, us);
+            webkit_user_script_unref(us);
+        }
         m_view = WEBKIT_WEB_VIEW(g_object_new(WEBKIT_TYPE_WEB_VIEW,
             "display", display, "user-content-manager", m_ucm, nullptr));
         g_object_unref(display);   // the view took its own ref at construct time; drop ours
@@ -458,6 +506,8 @@ public Q_SLOTS:
         wpe_view_set_visible(wpeView, TRUE);
         qInfo("[t] view mapped=%d size=%dx%d @%.0fms", wpe_view_get_mapped(wpeView),
               wpe_view_get_width(wpeView), wpe_view_get_height(wpeView), msSince(m_startUs));
+        if (qgetenv("RMWEB_GIF") != "1")
+            g_signal_connect(m_view, "resource-load-started", G_CALLBACK(&WpeEngine::onResource), this);
         g_signal_connect(m_view, "load-changed", G_CALLBACK(&WpeEngine::onLoadChanged), this);
         g_signal_connect(m_view, "notify::uri", G_CALLBACK(&WpeEngine::onUri), this);
         g_signal_connect(m_view, "notify::title", G_CALLBACK(&WpeEngine::onTitle), this);
@@ -1755,6 +1805,20 @@ private:
         }), self);
     }
 
+    // Tell the page's kStillGifs script which images are GIFs, whatever their address looks like.
+    static void onResource(WebKitWebView *, WebKitWebResource *res, WebKitURIRequest *, gpointer data) {
+        g_signal_connect(res, "notify::response", G_CALLBACK(+[](WebKitWebResource *res, GParamSpec *, gpointer data) {
+            auto *self = static_cast<WpeEngine*>(data);
+            WebKitURIResponse *resp = webkit_web_resource_get_response(res);
+            const gchar *mime = resp ? webkit_uri_response_get_mime_type(resp) : nullptr;
+            const gchar *uri = webkit_web_resource_get_uri(res);
+            if (!self->m_view || !uri || g_strcmp0(mime, "image/gif") != 0) return;
+            const std::string js = "rmwebGif(\"" + rmweb::jsStringEscape(uri) + "\")";
+            webkit_web_view_evaluate_javascript(self->m_view, js.c_str(), -1, kStillWorld, nullptr, self->m_cancel,
+                                                nullptr, nullptr);
+        }), data);
+    }
+
     static void onLoadChanged(WebKitWebView *view, WebKitLoadEvent ev, gpointer data) {
         auto *self = static_cast<WpeEngine*>(data);
         if (ev == WEBKIT_LOAD_STARTED) {
@@ -2315,6 +2379,7 @@ public:
         });
     }
     // Call before user-driven actions (page turn, reload, link) so the next WPE frame paints immediately.
+    void pageTurned() { m_turnUntilUs = g_get_monotonic_time() + 2500000; }
     void forceNextContent() {
         m_forceContentPresent = true;
         m_contentFlush.stop();
@@ -2667,6 +2732,7 @@ public Q_SLOTS:
             if (m_stripQueue.size() > 16) m_stripQueue.erase(m_stripQueue.begin());   // heals anyway
             if (m_partial) markDirty(dirty);
             m_hasPending = true;
+            if (urgent(dirty)) m_dirty = true;
             return;   // releaseGate drains the queue
         }
         if (isStrip && !canvas.isNull() && canvas.size() == full.size()
@@ -2689,17 +2755,29 @@ public Q_SLOTS:
         // the min interval since the last *content* present has elapsed (anti-frame-storm for SPAs).
         const gint64 now = g_get_monotonic_time();
         const gint64 minUs = static_cast<gint64>(m_contentMinPresentMs) * 1000LL;
-        if (m_forceContentPresent || m_lastContentPresentUs == 0 ||
+        if (urgent(dirty) || m_lastContentPresentUs == 0 ||
             (now - m_lastContentPresentUs) >= minUs) {
-            m_forceContentPresent = false;
             m_contentFlush.stop();
             schedule(/*guardTouch=*/true);
             return;
         }
-        // Coalesce: present the newest pending after the remaining wait.
-        const int waitMs = static_cast<int>((minUs - (now - m_lastContentPresentUs) + 999) / 1000);
+        flushLater();
+    }
+    // Coalesce: present the newest pending frame once the content interval is over.
+    void flushLater() {
+        const gint64 leftMs = m_contentMinPresentMs - (g_get_monotonic_time() - m_lastContentPresentUs) / 1000;
         if (!m_contentFlush.isActive())
-            m_contentFlush.start(std::max(50, waitMs));
+            m_contentFlush.start(static_cast<int>(std::max<gint64>(50, leftMs)));
+    }
+    // May this frame skip the content interval? A user action frees the next frame. A page turn frees every
+    // LARGE frame for a while: WebKit paints a turn in several passes, and a small animated strip arriving
+    // first must not use up the turn's exemption.
+    bool urgent(const QRect &dirty) {
+        const bool large = dirty.isNull() || dirty.height() * 4 >= kPanelH;
+        if (large && g_get_monotonic_time() < m_turnUntilUs) return true;
+        const bool forced = m_forceContentPresent;
+        m_forceContentPresent = false;
+        return forced;
     }
     // Chrome state (fed by engine signals on the GUI thread). Each re-presents the current frame with the
     // new chrome via the SAME serializer — never a bare update() (that would risk an overlapping present).
@@ -3238,7 +3316,8 @@ private:
         }
         m_stripQueue.clear();
         if (m_exiting) return;                            // draining for exit: no re-present
-        if (m_hasPending || m_dirty) presentNext();   // newer frame or a chrome change queued -> present it
+        if (m_dirty) presentNext();                       // a due frame or a chrome change queued -> present it
+        else if (m_hasPending) flushLater();              // strips that queued mid-present keep the interval too
     }
     static const int kQtfbFullEvery = 6;         // AppLoad window, B&W fast mode: full refresh every N content presents
     static const int kFallbackMs = 2500;         // release even if frameSwapped never fires (>= worst refresh)
@@ -3252,6 +3331,7 @@ private:
     QRect m_lastPresentRect;                     // damage rect of the in-flight present (presentFast re-push)
     bool m_nextGuardTouch = true;                // whether the next present arms the phantom-touch guard
     bool m_lastPresentGuarded = true;            // last present used the guard (for frameSwapped re-arm)
+    gint64 m_turnUntilUs = 0;                    // large frames skip the content interval until then (page turn)
     bool m_forceContentPresent = false;          // next setImage bypasses content throttle (user action)
     bool m_bwFast = false;                       // settings-page B&W fast mode (grayscale present path)
     bool m_grayDirty = true;                     // grayscale cache needs (re)build (new frame / toggle)
@@ -3884,7 +3964,7 @@ int main(int argc, char **argv) {
         touchReader.moveToThread(&touchThread);
         QObject::connect(&touchThread, &QThread::started, &touchReader, &TouchReader::run);
         QObject::connect(&touchReader, &TouchReader::swipe, &app, [&engine, view](int dir) {
-            view->forceNextContent();   // page-turn frame must paint immediately (bypass SPA throttle)
+            view->pageTurned();   // page-turn frames must paint immediately (bypass SPA throttle)
             if (dir > 0) engine.pageNext(); else engine.pagePrev();
         });
         // Reader-first tap routing (queued worker->GUI). The chrome is painted INTO the frame (B2), so we
@@ -3944,10 +4024,10 @@ int main(int argc, char **argv) {
                     z.edgeFrac = 0.15;   // 15% edges (was 22% — too greedy, ate link taps)
                     const auto a = rmweb::classifyTap(x, y, kPanelW, kPanelH, z);
                     if (a == rmweb::TapAction::Next) {
-                        view->forceNextContent(); engine.pageNext(); return;
+                        view->pageTurned(); engine.pageNext(); return;
                     }
                     if (a == rmweb::TapAction::Prev) {
-                        view->forceNextContent(); engine.pagePrev(); return;
+                        view->pageTurned(); engine.pagePrev(); return;
                     }
                     if (a == rmweb::TapAction::SummonChrome) {
                         view->setChromeOn(true);
