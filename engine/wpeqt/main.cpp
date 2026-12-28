@@ -70,7 +70,6 @@
 
 #include "gesture.h"   // pure tap/swipe classifier (unit-tested in tests/gesture_test.cpp)
 #include "url.h"       // pure URL normalizer (unit-tested in tests/url_test.cpp)
-#include "tapzone.h"   // pure tap-zone classifier (unit-tested in tests/tapzone_test.cpp)
 #include "keyboard.h"  // pure on-screen-keyboard layout + hit-test (unit-tested in tests/keyboard_test.cpp)
 #include "profile.h"   // persistent store: bookmarks / history / settings
 #include "library.h"   // PDF/EPUB download -> xochitl library import (tests/library_test.cpp)
@@ -516,8 +515,8 @@ class WpeEngine : public QObject {
     using Reply = std::function<void(int status, const QJsonObject &reply)>;
     enum class PinAsk { None, Choose, Repeat, Unlock, ReadeckServer };   // ReadeckServer: an address, not a PIN
 public:
-    WpeEngine(QString url, int w, int h)
-        : m_url(std::move(url)), m_w(w), m_h(h),
+    WpeEngine(QString url, int w, int h, int top)
+        : m_url(std::move(url)), m_w(w), m_h(h), m_top(top),
           m_ctx(g_main_context_new()), m_loop(g_main_loop_new(m_ctx, FALSE)),
           m_cancel(g_cancellable_new()) {
         if (const char *e = getenv("RMWEB_READER_FONT")) { const int v = atoi(e); if (v >= 14 && v <= 96) m_readerFont = v; }
@@ -546,7 +545,6 @@ Q_SIGNALS:
     void bwFastChanged(bool on);                   // settings-page B&W fast mode toggle -> view render path
     void textBoostChanged(bool on);                // settings-page text darkening toggle -> view render path
     void settleFlashChanged(bool on);              // settings-page settle-flash toggle -> view panel path
-    void linkMissed();                             // a content tap hit no link -> GUI falls back to chrome toggle
     void bookmarkedChanged(bool on);               // current page bookmark state changed
     void notice(const QString &text);              // transient toast in the chrome (find results, downloads)
     void ghostClearRequested();                    // settings-page "Clear ghosting now" -> view does a full develop
@@ -643,7 +641,7 @@ public Q_SLOTS:
         // [1.0,3.0] -> forced to 2.0; 1.0 = the old cramped behaviour). See zoom-readability.md.
         double dpr = qgetenv("RMWEB_DPR").toDouble(); if (dpr < 1.0 || dpr > 3.0) dpr = 2.0;
         m_dpr = dpr;   // panel-px -> CSS-px factor, for elementFromPoint link hit-testing on a tap
-        const int logW = static_cast<int>(m_w / dpr), logH = static_cast<int>(m_h / dpr);
+        const int logW = static_cast<int>(m_w / dpr), logH = static_cast<int>((m_h - m_top) / dpr);
         // Size the toplevel first (headless default is 0x0 -> empty paints), then force a real
         // visible FALSE->TRUE transition so the view MAPS (WebKit only keeps painting while mapped).
         if (WPEToplevel *top = wpe_view_get_toplevel(wpeView)) {
@@ -1288,7 +1286,7 @@ public Q_SLOTS:
             // flag there would leak the exemption onto an unrelated navigation.)
             if (!peek) m_expectUserNav = true;
             const double scale = std::max(0.5, m_dpr * m_zoom);
-            const int cx = int(x / scale), cy = int(y / scale);
+            const int cx = int(x / scale), cy = int((y - m_top) / scale);
             gchar *js = g_strdup_printf(
                 "(function(x,y){"
                 "var PEEK=%d;"
@@ -1883,7 +1881,7 @@ private:
             case rmweb::TapHit::None:                       // peek mode: long-press on empty space = no-op
                 // A non-navigating tap must not leak the user-nav exemption probeWith armed onto
                 // the site's NEXT auto-refresh — it would sail through as if user-initiated.
-                if (!self->m_lastProbePeek) { self->m_expectUserNav = false; Q_EMIT self->linkMissed(); }
+                if (!self->m_lastProbePeek) { self->m_expectUserNav = false; }
                 break;
             case rmweb::TapHit::Link:  break;   // the navigation proceeds on its own
             case rmweb::TapHit::Peek: {          // long-press on a link -> toast its target (truncated)
@@ -2633,6 +2631,7 @@ private:
         const int w = wpe_buffer_get_width(buffer);
         const int h = wpe_buffer_get_height(buffer);
         if (w <= 0 || h <= 0) return;
+        self->m_top = std::max(0, self->m_h - h);   // the page sits at the bottom of the panel, under the toolbar
         self->m_frames++;
 
         // Read the SHM buffer directly: wpe_buffer_import_to_pixels() returns a garbage size on
@@ -2721,7 +2720,10 @@ private:
         QImage img(pix, w, h, stride, QImage::Format_ARGB32);   // SHM wrap (B,G,R,A == ARGB32)
         if (dirty.isNull()) {
             // WPE SHM memory order is B,G,R,A (ARGB8888 little-endian) == QImage::Format_ARGB32.
-            QImage out = img.copy();
+            QImage out(w, self->m_top + h, QImage::Format_ARGB32);
+            out.fill(Qt::white);   // behind the toolbar
+            for (int y = 0; y < h; ++y)
+                std::memcpy(out.scanLine(self->m_top + y), pix + static_cast<gsize>(y) * stride, size_t(w) * 4);
             self->m_prevFrame = img.copy();   // worker's own base — deep, never shared with the emit
             Q_EMIT self->frameReady(out, self->m_frames, QRect());
         } else {
@@ -2733,14 +2735,16 @@ private:
                 std::memcpy(self->m_prevFrame.scanLine(dirty.top() + y) + static_cast<size_t>(dirty.x()) * 4,
                             strip.scanLine(y), size_t(dirty.width()) * 4);
             }
-            Q_EMIT self->frameReady(strip, self->m_frames, dirty);
+            Q_EMIT self->frameReady(strip, self->m_frames, dirty.translated(0, self->m_top));
         }
         qCDebug(lcEngine, "[t] row-diff: %d/%d rows changed, strip-copy %.1fms",
                 rowsChanged, h, (g_get_monotonic_time() - tDiff) / 1000.0);
     }
 
     QString m_url;
-    int m_w, m_h, m_frames = 0;
+    int m_w, m_h;              // the whole panel
+    int m_top;                 // the page starts below the toolbar, this many panel px down
+    int m_frames = 0;
     GMainContext *m_ctx = nullptr;
     GMainLoop *m_loop = nullptr;
     GCancellable *m_cancel = nullptr;            // cancels an in-flight content-filter save on shutdown
@@ -2801,7 +2805,7 @@ private:
     std::string m_curUrl, m_curTitle;               // current committed page (for history + bookmark)
     int m_curScroll = 0;                            // last recorded scroll offset of m_curUrl (CSS px)
     bool m_userScrolled = false;                    // a page turn happened on this load (suppress restore)
-    bool m_lastProbePeek = false;                   // the in-flight tap probe is a long-press peek (no linkMissed)
+    bool m_lastProbePeek = false;                   // the in-flight tap probe is a long-press peek 
     rmweb::FieldKind m_pendingFieldKind = rmweb::FieldKind::None;   // kind of the last focused field (autofill learn)
     rmweb::Vault m_vault;                 // saved logins, encrypted under the user's PIN (vault.bin)
     static constexpr const char *kDeviceGrant = "urn:ietf:params:oauth:grant-type:device_code";
@@ -3004,11 +3008,10 @@ public:
         else if (m_renderFailed && !urlEditing)      drawRenderNotice(p, w, h);
         else if (m_rendering && !m_renderFailed)     drawRenderingBadge(p, w);
         if (!m_notice.isEmpty())                 drawNoticeToast(p, w);   // toast overlays content, not chrome
-        if (m_readProgress >= 0.0 && !m_editing) drawReadProgress(p, w, h);  // bottom edge, even in reader-fullscreen
-        const bool bar = m_chromeOn || m_editing;   // reader-fullscreen: hide chrome (an open keyboard
-        if (bar) drawChromeBar(p, w);               //  — e.g. a tapped form field — still needs the bar)
-        if (m_loading || m_loadTail) {              // load progress: the toolbar's lower edge, or the top edge
-            const qreal y = bar ? kBarH() - kLoadBarH : 0;
+        if (m_readProgress >= 0.0 && !m_editing) drawReadProgress(p, w, h);  // bottom edge
+        drawChromeBar(p, w);
+        if (m_loading || m_loadTail) {              // load progress: the toolbar's lower edge
+            const qreal y = kBarH() - kLoadBarH;
             p->fillRect(QRectF(0, y, w, kLoadBarH), Qt::white);
             p->fillRect(QRectF(0, y + kLoadBarH - 3, w, 3), Qt::black);
             p->fillRect(QRectF(0, y, w * m_loadProgress, kLoadBarH), Qt::black);
@@ -3030,7 +3033,7 @@ public:
         return c;
     }
     Hit hitChrome(int x, int y) const {
-        if (!m_chromeOn || y >= kBarH()) return None;
+        if (y >= kBarH()) return None;
         const ChromeX c = chromeLayout();
         if (x < kBackX())         return Back;
         if (x < kFwdX())          return Fwd;
@@ -3049,7 +3052,6 @@ public:
         }
         return Address;
     }
-    bool chromeOn()  const { return m_chromeOn; }
     bool isExiting() const { return m_exiting; }   // drainForExit ran — the router must ignore taps
     bool readerAvailable() const { return m_readerable || m_readerMode; }   // a Reader tap is a no-op otherwise
     bool canGoBack() const { return m_canBack; }
@@ -3125,7 +3127,6 @@ public:
         m_editing = true;
         m_editPrompt.clear();
         m_editField = false; m_editMasked = false;
-        m_chromeWasOff = false;   // the address bar is only reachable with the chrome already on
         g_urlEditing.store(true, std::memory_order_release);
         m_editBuf.clear();   // start blank; m_addr stays as the "old" value until a successful Go
         m_kbShift = false; m_kbSym = false; rebuildKeys();   // always reopen on the plain letters page
@@ -3134,16 +3135,13 @@ public:
     }
     // Form-field entry (a text field on the page was tapped): the keyboard opens PRE-FILLED with the
     // field's current value; Go commits into the field (fieldTextEntered), Cancel discards.
-    // masked = password input -> the echo shows '*'. Chrome is summoned so the input line is visible
-    // (m_chromeWasOff remembers a hidden bar; endEdit restores it).
+    // masked = password input -> the echo shows '*'.
     // suggest = autofill prefill, used only when the field itself is empty (a learned value the
     // user can edit or accept with Go).
     void beginFieldEdit(const QString &value, bool masked, const QString &suggest, const QString &prompt = QString()) {
         m_editing = true;
         m_editPrompt = prompt;
         m_editField = true; m_editMasked = masked;
-        m_chromeWasOff = !m_chromeOn;           // remember — endEdit re-hides a summoned bar
-        m_chromeOn = true;                      // the keyboard needs the bar (chrome may be hidden)
         g_urlEditing.store(true, std::memory_order_release);
         const bool useSuggest = value.isEmpty() && !suggest.isEmpty();   // prefill an EMPTY field only
         m_editBuf = useSuggest ? suggest : value;
@@ -3164,7 +3162,6 @@ public:
         m_kbFlush.stop();
         m_editing = false;
         m_editField = false; m_editMasked = false;
-        if (m_chromeWasOff) { m_chromeOn = false; m_chromeWasOff = false; }   // re-hide a summoned bar
         m_kbPressed = -1;
         g_urlEditing.store(false, std::memory_order_release);
         m_editBuf.clear();
@@ -3325,7 +3322,6 @@ public Q_SLOTS:
     }
     // Chrome state (fed by engine signals on the GUI thread). Each re-presents the current frame with the
     // new chrome via the SAME serializer — never a bare update() (that would risk an overlapping present).
-    void setChromeOn(bool v)       { if (v != m_chromeOn) { m_chromeOn = v; scheduleDirty(barZone()); } }
     // B&W fast mode (settings page): present grayscale frames — the panel's fast mono waveform develops
     // them fully, while colour content under a fast waveform stays washed out until a slow full pass.
     // And force that fast waveform ourselves per content present (presentFast below).
@@ -3491,7 +3487,7 @@ private:
         p->setPen(Qt::black);
     }
     // Reading-progress bar (KOReader-style): a thin track along the very bottom edge, black fill =
-    // fraction read. Painted even with the chrome hidden (reader fullscreen); skipped while the
+    // fraction read. Skipped while the
     // keyboard is up (it covers the bottom edge anyway).
     void drawReadProgress(QPainter *p, qreal w, qreal h) const {
         const qreal th = 6;
@@ -3957,7 +3953,7 @@ private:
     static int kStarW()  { return int(100 * uiScale()); }
     bool m_powerArmed = false;                   // two-tap ⏻: first tap armed (3 s window), second quits
     static int kClearW() { return int(72 * uiScale()); }   // × clear-button zone on the address box right
-    bool m_chromeOn = true, m_canBack = false, m_canFwd = false, m_loading = false;
+    bool m_canBack = false, m_canFwd = false, m_loading = false;
     Hit m_pressed = None;                // chrome button currently flashing its pressed state
     int m_tlsState = 0;                  // 0 = http/none, 1 = https ok, 2 = https with cert errors
     qreal m_loadProgress = 0.0;          // 0..1 shown load progress (bar and badge)
@@ -3975,7 +3971,6 @@ private:
     QString m_addr;
     bool m_editing = false;             // URL-entry mode: the on-screen keyboard is shown over the page
     bool m_editField = false;           // editing a PAGE form field (vs the address bar URL)
-    bool m_chromeWasOff = false;        // chrome visibility before a field edit summoned the bar (endEdit restores it)
     QString m_editPrompt;               // non-empty = PIN entry; shown in the empty input line
     bool m_editMasked = false;          // the field is a password input -> echo '*'
     QString m_editBuf;                  // the URL currently being typed
@@ -4382,7 +4377,7 @@ int main(int argc, char **argv) {
     const QString savePath = (argc > 2) ? QString::fromUtf8(argv[2]) : QString();
 
     QThread thread;
-    WpeEngine engine(url, kPanelW, kPanelH);
+    WpeEngine engine(url, kPanelW, kPanelH, WpeView::kBarH());
     engine.moveToThread(&thread);
     QObject::connect(&thread, &QThread::started, &engine, &WpeEngine::start);
 
@@ -4569,9 +4564,8 @@ int main(int argc, char **argv) {
             if (dir > 0) engine.pageNext(); else engine.pagePrev();
         });
         // Reader-first tap routing (queued worker->GUI). The chrome is painted INTO the frame (B2), so we
-        // hit-test it in C++: a tap on the bar runs its button; a tap on the page toggles chrome (hide when
-        // shown -> read fullscreen, summon when hidden); with chrome hidden the tap-zones (tapzone.h) turn
-        // pages at the edges. tap(x,y) is in panel px.
+        // hit-test it in C++: a tap on the bar runs its button; any other tap goes to the page. The
+        // toolbar always stays, and the page is laid out below it (m_top). tap(x,y) is in panel px.
         QObject::connect(&touchReader, &TouchReader::tap, win ? win : qobject_cast<QObject*>(&app),
             [&engine, view](int x, int y) {
                 if (view->isExiting()) return;   // mid-drain (waveform/exit): no taps, no power-confirm
@@ -4619,31 +4613,10 @@ int main(int argc, char **argv) {
                     engine.stopLoading();
                     return;
                 }
-                // Page-turn zones: when chrome is HIDDEN use left/right edges (reading mode).
-                // When chrome is SHOWN, edges would steal link taps — only swipe pages then.
-                // Swipe always pages (connected above).
-                if (!view->chromeOn()) {
-                    rmweb::TapZones z;
-                    z.edgeFrac = 0.15;   // 15% edges (was 22% — too greedy, ate link taps)
-                    const auto a = rmweb::classifyTap(x, y, kPanelW, kPanelH, z);
-                    if (a == rmweb::TapAction::Next) {
-                        view->pageTurned(); engine.pageNext(); return;
-                    }
-                    if (a == rmweb::TapAction::Prev) {
-                        view->pageTurned(); engine.pagePrev(); return;
-                    }
-                    if (a == rmweb::TapAction::SummonChrome) {
-                        view->setChromeOn(true);
-                        return;
-                    }
-                }
-                // Content / chrome-visible: try link (or interactive control) at the point.
+                // Content: try link (or interactive control) at the point.
                 view->forceNextContent();
                 engine.tapLink(x, y);
             }, Qt::QueuedConnection);
-        // A content tap with no link underneath -> the old behaviour: toggle the chrome (show <-> hide).
-        QObject::connect(&engine, &WpeEngine::linkMissed, win ? win : qobject_cast<QObject*>(&app),
-            [view]{ view->setChromeOn(!view->chromeOn()); }, Qt::QueuedConnection);
         // Long-press on a link -> toast its target URL without navigating (peek, read-only probe).
         // Long-press on the CHROME is not a content peek — hit-test first (same as the tap path).
         QObject::connect(&touchReader, &TouchReader::longPress, win ? win : qobject_cast<QObject*>(&app),

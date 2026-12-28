@@ -1,7 +1,7 @@
 // Pure protocol helpers for the content-tap probe — no Qt, no device deps, unit-tested off-device
 // (tests/fieldprobe_test.cpp). The engine's tap JS (main.cpp) classifies what a content tap hit and
 // answers ONE of these line-protocol strings:
-//   "none"                    — empty area (GUI falls back to the chrome toggle)
+//   "none"                    — empty area (nothing happens)
 //   "link"                    — a link/button was followed (navigation proceeds on its own)
 //   "peek\n<href>"            — long-press peek: a link was hit but NOT followed; href = its target
 //   "tick\n<label>"           — a checkbox/radio toggled or a <select> cycled; label = new state text
