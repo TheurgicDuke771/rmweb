@@ -275,6 +275,50 @@ static const char *kSiteCss =
     "*,*::before,*::after{animation-duration:0s!important;animation-delay:0s!important;"
     "transition-duration:0s!important;transition-delay:0s!important;scroll-behavior:auto!important}";
 
+// Stand-ins for two things this WebKit build lacks and page scripts call without checking. An error there makes
+// React-based sites remove their whole page: www.newyorker.com went blank seconds after loading.
+//  - <video>/<audio>: built without media, so they are unknown elements with no play()/pause(). The stand-ins
+//    answer truthfully that nothing can be played.
+//  - cookieStore: the promise-based way to read cookies, here on top of document.cookie.
+// Runs before the page's own scripts, in the page's world. Off with RMWEB_SHIMS=0.
+static const char *kShims = R"JS((function(){
+  function add(o,k,v){if(!(k in o))Object.defineProperty(o,k,{value:v,writable:true,configurable:true});}
+  if(!('HTMLMediaElement' in window)){
+    var P=HTMLUnknownElement.prototype,none={length:0,start:function(){throw new RangeError('empty');},end:function(){throw new RangeError('empty');}};
+    add(P,'pause',function(){}); add(P,'load',function(){}); add(P,'canPlayType',function(){return '';});
+    add(P,'play',function(){return Promise.reject(new DOMException('No media support','NotSupportedError'));});
+    add(P,'paused',true); add(P,'ended',false); add(P,'currentTime',0); add(P,'duration',NaN); add(P,'readyState',0);
+    add(P,'networkState',0); add(P,'buffered',none); add(P,'played',none); add(P,'seekable',none);
+    var kind=function(name,re){
+      var C=function(){throw new TypeError('Illegal constructor');};
+      Object.defineProperty(C,'name',{value:name}); C.prototype=Object.create(P);
+      Object.defineProperty(C,Symbol.hasInstance,{value:function(e){return e instanceof HTMLUnknownElement&&re.test(e.localName);}});
+      add(window,name,C);
+    };
+    kind('HTMLMediaElement',/^(video|audio)$/); kind('HTMLVideoElement',/^video$/); kind('HTMLAudioElement',/^audio$/);
+    add(window,'Audio',function(src){var a=document.createElement('audio');if(src!==undefined)a.setAttribute('src',src);return a;});
+  }
+  if(window.isSecureContext&&!('cookieStore' in window)){
+    var all=function(q){
+      var n=q&&typeof q==='object'?q.name:q;
+      return document.cookie.split('; ').filter(Boolean).map(function(c){
+        var i=c.indexOf('=');return i<0?{name:'',value:c}:{name:c.slice(0,i),value:c.slice(i+1)};
+      }).filter(function(c){return n===undefined||c.name===n;});
+    };
+    var put=function(o){
+      var e=o.expires;
+      document.cookie=o.name+'='+o.value+'; path='+(o.path||'/')+(o.domain?'; domain='+o.domain:'')
+        +(e!==undefined&&e!==null?'; expires='+new Date(+e).toUTCString():'')+'; samesite='+(o.sameSite||'strict')+'; secure';
+    };
+    var S=new EventTarget();
+    add(S,'getAll',async function(q){return all(q);});
+    add(S,'get',async function(q){return all(q)[0]||null;});
+    add(S,'set',async function(a,b){put(typeof a==='object'?a:{name:a,value:b});});
+    add(S,'delete',async function(a){var o=typeof a==='object'?a:{name:a};put({name:o.name,value:'',path:o.path,domain:o.domain,expires:0});});
+    add(S,'onchange',null); add(window,'cookieStore',S);
+  }
+})();)JS";
+
 // Animated GIFs shown as stills: every GIF frame makes WebKit recomposite the whole page in software, so one
 // sticky animated banner slows each page turn. A canvas holding the current frame is laid over the image
 // (cross-origin pixels cannot be exported into a new src), and the hidden image stops animating but keeps
@@ -519,6 +563,12 @@ public Q_SLOTS:
             webkit_user_content_manager_add_style_sheet(m_ucm, ss);
             webkit_user_style_sheet_unref(ss);
             m_siteCssOn = true;
+        }
+        if (qgetenv("RMWEB_SHIMS") != "0") {
+            WebKitUserScript *us = webkit_user_script_new(kShims, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+                WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START, nullptr, nullptr);
+            webkit_user_content_manager_add_script(m_ucm, us);
+            webkit_user_script_unref(us);
         }
         if (qgetenv("RMWEB_GIF") != "1") {
             WebKitUserScript *us = webkit_user_script_new_for_world(kStillGifs, WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
@@ -829,6 +879,9 @@ public Q_SLOTS:
             return FALSE;
         }), this);
 
+        // DIAG (RMWEB_DEBUG_CONSOLE=1): the page's own console messages and script errors on stdout.
+        if (qgetenv("RMWEB_DEBUG_CONSOLE") == "1")
+            webkit_settings_set_enable_write_console_messages_to_stdout(webkit_web_view_get_settings(m_view), TRUE);
         // User-Agent: env override for this run only; else persisted setting; else WPE default.
         // RMWEB_UA=mobile opts into lighter mobile layout for heavy JS-app sites; any other non-empty value =
         // that exact string; "off" = use WPE default and clear any persisted UA (saved to disk below, so
@@ -3746,8 +3799,10 @@ private:
     // Chrome layout: metrics scale with the panel width (Paper Pro 1620 = scale 1.0, the reference;
     // Move 954 -> 0.59, clamped to 0.6 so tap targets stay finger-sized on e-ink). Left cluster |
     // address box | A- A+ ★ Reader Power. The address box gets whatever the clusters leave.
+public:
     static qreal uiScale() { return qBound(0.60, qreal(kPanelW) / 1620.0, 1.0); }
     static int kBarH()   { return int(104 * uiScale()); }
+private:
     static int kBackX()  { return int(150 * uiScale()); }
     static int kFwdX()   { return int(300 * uiScale()); }
     static int kRelX()   { return int(480 * uiScale()); }
@@ -3943,8 +3998,9 @@ private:
             // Keyboard: short debounce. Normal UI: 250 ms anti-double-tap.
             const gint64 tapDebounceUs = editing ? 40000 : 250000;
             if (m_lastTapUs && now - m_lastTapUs < tapDebounceUs) return;
-            // Phantom-touch guard during e-ink refresh — never while typing.
-            if (!editing && !isPen && touchGuarded()) {
+            // Phantom-touch guard during e-ink refresh — never while typing, and in an AppLoad window not on
+            // the toolbar: a button tapped right after a page turn must work.
+            if (!editing && !isPen && !(g_qtfb && y < WpeView::kBarH()) && touchGuarded()) {
                 qCDebug(lcEngine, "[touch] dropped (refresh guard)");
                 return;
             }
