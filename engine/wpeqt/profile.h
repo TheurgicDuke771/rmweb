@@ -15,7 +15,7 @@ namespace rmweb {
 
 struct Bookmark { std::string url, title; };
 struct HistoryEntry { std::string url, title; long ts = 0; };
-struct Settings { double zoom = 0.5; int readerFont = 30; std::string ua; bool readerDark = false;
+struct Settings { double zoom = 1.0; int readerFont = 30; std::string ua; bool readerDark = false;
                   std::string autofillEmail, autofillUser, autofillName;   // learn-as-you-type autofill
                   bool block = true;        // content blocker (3rd-party scripts/media/fonts + cosmetic)
                   bool siteCss = true;      // kSiteCss fit-to-width + e-ink calm-down user stylesheet
@@ -25,6 +25,7 @@ struct Settings { double zoom = 0.5; int readerFont = 30; std::string ua; bool r
                                             // anti-aliased edges otherwise read pale on the panel)
                   bool settleFlash = true;  // one full-quality panel develop once the page goes quiet
                                             // (the QPA auto waveform underdrives black on fast presents)
+                  bool fastJs = true;       // JavaScriptCore baseline JIT instead of the interpreter
                   int autoRefreshSec = 15;  // >0: min seconds between same-URL auto-navigations;
                                             // 0: guard off (allow all); -1: block all auto-refreshes
                 };
@@ -238,21 +239,11 @@ inline bool saveTabs(const std::string& dir, const std::vector<Tab>& tabs) {
     return detail::atomicWrite(dir + "/tabs.txt", s);
 }
 
-// --- password store ---------------------------------------------------------
-// One login per host. The password is OBFUSCATED (XOR with a fixed key + hex), not encrypted —
-// it only keeps casual shoulder/ssh readers from seeing plaintext; the profile dir is 0700.
+// --- old password store ------------------------------------------------------
+// Up to 0.9.7 logins sat in passwords.txt, XORed with a fixed key (obfuscation, not encryption). Only
+// reading and erasing remain, to move them into the encrypted vault (vault.h) when a PIN is chosen.
 struct PasswordEntry { std::string host, user, passObf; };
 
-inline std::string obfuscatePassword(const std::string& plain) {
-    static const char key[] = "rmweb-eink-1";
-    static const char *hex = "0123456789abcdef";
-    std::string o; o.reserve(plain.size() * 2);
-    for (size_t i = 0; i < plain.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(plain[i]) ^ static_cast<unsigned char>(key[i % (sizeof key - 1)]);
-        o += hex[c >> 4]; o += hex[c & 15];
-    }
-    return o;
-}
 inline std::string deobfuscatePassword(const std::string& obf) {
     static const char key[] = "rmweb-eink-1";
     auto nib = [](char c) -> int {
@@ -269,17 +260,6 @@ inline std::string deobfuscatePassword(const std::string& obf) {
     }
     return o;
 }
-// Insert or replace the entry for host; keeps the most recent login.
-inline void upsertPassword(std::vector<PasswordEntry>& v, const std::string& host,
-                           const std::string& user, const std::string& plain) {
-    if (host.empty() || plain.empty()) return;
-    for (auto& e : v) if (e.host == host) { e.user = user; e.passObf = obfuscatePassword(plain); return; }
-    v.push_back({host, user, obfuscatePassword(plain)});
-}
-inline const PasswordEntry* findPassword(const std::vector<PasswordEntry>& v, const std::string& host) {
-    for (const auto& e : v) if (e.host == host) return &e;
-    return nullptr;
-}
 inline std::vector<PasswordEntry> loadPasswords(const std::string& dir) {
     std::vector<PasswordEntry> out;
     for (const auto& ln : detail::readLines(dir + "/passwords.txt")) {
@@ -289,9 +269,11 @@ inline std::vector<PasswordEntry> loadPasswords(const std::string& dir) {
     }
     return out;
 }
-inline bool savePasswords(const std::string& dir, const std::vector<PasswordEntry>& v) {
-    std::string s; for (const auto& e : v) s += sanitizeField(e.host) + "\t" + sanitizeField(e.user) + "\t" + e.passObf + "\n";
-    return detail::atomicWrite(dir + "/passwords.txt", s);
+inline void erasePasswords(const std::string& dir) {
+    const std::string p = dir + "/passwords.txt";
+    if (access(p.c_str(), F_OK) != 0) return;
+    if (std::remove(p.c_str()) != 0)
+        std::fprintf(stderr, "[profile] cannot remove %s: %s\n", p.c_str(), std::strerror(errno));
 }
 inline Settings loadSettings(const std::string& dir) {
     Settings s;
@@ -309,10 +291,11 @@ inline Settings loadSettings(const std::string& dir) {
         else if (k == "siteCss") s.siteCss = (v != "0");
         else if (k == "bwFast") s.bwFast = (v == "1");
         else if (k == "textBoost") s.textBoost = (v != "0");   // default ON: absent/corrupt stays true
+        else if (k == "fastJs") s.fastJs = (v != "0");             // default ON
         else if (k == "settleFlash") s.settleFlash = (v != "0");   // default ON: same rule
         else if (k == "autoRefreshSec") s.autoRefreshSec = std::atoi(v.c_str());
     }
-    if (!(s.zoom >= 0.5 && s.zoom <= 3.0)) s.zoom = 0.5;                 // clamp corrupt values (0.5 = the default)
+    if (!(s.zoom >= 0.5 && s.zoom <= 3.0)) s.zoom = 1.0;                 // clamp corrupt values (1.0 = the default)
     if (!(s.readerFont >= 14 && s.readerFont <= 96)) s.readerFont = 30;
     // autoRefreshSec has a fixed valid set (the settings page cycles through it); snap anything else.
     if (s.autoRefreshSec != -1 && s.autoRefreshSec != 0 && s.autoRefreshSec != 15 &&
@@ -331,6 +314,7 @@ inline bool saveSettings(const std::string& dir, const Settings& s) {
                     + "siteCss=" + std::string(s.siteCss ? "1" : "0") + "\n"
                     + "bwFast=" + std::string(s.bwFast ? "1" : "0") + "\n"
                     + "textBoost=" + std::string(s.textBoost ? "1" : "0") + "\n"
+                    + "fastJs=" + std::string(s.fastJs ? "1" : "0") + "\n"
                     + "settleFlash=" + std::string(s.settleFlash ? "1" : "0") + "\n"
                     + "autoRefreshSec=" + std::to_string(s.autoRefreshSec) + "\n";
     return detail::atomicWrite(dir + "/settings.txt", out);

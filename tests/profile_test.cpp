@@ -73,7 +73,7 @@ int main() {
 
     // corrupt/missing -> defaults
     Settings s3 = loadSettings(dir + "/missing-subdir");
-    CHECK(s3.zoom > 0.49 && s3.zoom < 0.51); CHECK(s3.readerFont == 30); CHECK(s3.ua.empty());
+    CHECK(s3.zoom > 0.99 && s3.zoom < 1.01); CHECK(s3.readerFont == 30); CHECK(s3.ua.empty());
     CHECK(s3.block);                                   // no settings file -> content blocker defaults on
 
     // atomicWrite: a failed write returns false and must NOT clobber an existing good file
@@ -98,7 +98,7 @@ int main() {
     // loadSettings clamps out-of-range values back to defaults (zoom [0.5,3.0], readerFont [14,96])
     CHECK(detail::atomicWrite(dir + "/settings.txt", "zoom=99\nreaderFont=5\n"));
     Settings sc = loadSettings(dir);
-    CHECK(sc.zoom > 0.49 && sc.zoom < 0.51); CHECK(sc.readerFont == 30);
+    CHECK(sc.zoom > 0.99 && sc.zoom < 1.01); CHECK(sc.readerFont == 30);
     CHECK(detail::atomicWrite(dir + "/settings.txt", "zoom=0.5\nreaderFont=96\n"));
     Settings se = loadSettings(dir);
     CHECK(se.zoom == 0.5); CHECK(se.readerFont == 96);      // range edges are kept, not clamped
@@ -152,39 +152,15 @@ int main() {
     CHECK(detail::atomicWrite(dir + "/tabs.txt", "http://ok\tT\nno-tab\n"));
     CHECK(loadTabs(dir).size() == 1);                             // malformed line skipped
 
-    // password store: obfuscate is reversible, not plaintext, empty stays empty; corrupt hex -> ""
-    CHECK(obfuscatePassword("").empty());
-    const std::string obf = obfuscatePassword("s3cret!");
-    CHECK(!obf.empty()); CHECK(obf != "s3cret!"); CHECK(obf.find("s3cret") == std::string::npos);
-    CHECK(deobfuscatePassword(obf) == "s3cret!");
-    CHECK(deobfuscatePassword("zz").empty());                     // non-hex -> absent
-    CHECK(deobfuscatePassword("abc").size() == 1);                // odd length -> dangling nibble ignored
-    // upsert/find: one entry per host, re-save replaces; empty host/pass ignored
-    std::vector<PasswordEntry> pw;
-    upsertPassword(pw, "ex.com", "u1", "p1");
-    upsertPassword(pw, "other.com", "u2", "p2");
-    upsertPassword(pw, "ex.com", "u1b", "p1b");                   // same host -> replace
-    CHECK(pw.size() == 2);
-    const PasswordEntry *e1 = findPassword(pw, "ex.com");
-    CHECK(e1 && e1->user == "u1b"); CHECK(deobfuscatePassword(e1->passObf) == "p1b");
-    CHECK(findPassword(pw, "missing.com") == nullptr);
-    const size_t before = pw.size();
-    upsertPassword(pw, "", "u", "p"); upsertPassword(pw, "h", "u", "");
-    CHECK(pw.size() == before);
-    // round-trip; malformed lines skipped; host/user sanitized on save
-    CHECK(savePasswords(dir, pw));
-    auto pw2 = loadPasswords(dir);
-    CHECK(pw2.size() == 2); CHECK(pw2[0].host == "ex.com");
-    CHECK(deobfuscatePassword(pw2[0].passObf) == "p1b");
-    CHECK(detail::atomicWrite(dir + "/passwords.txt", "h\tu\tff00\nno-tab\nonlyone\t\n"));
-    CHECK(loadPasswords(dir).size() == 1);
-    upsertPassword(pw, "ex.com", "lo\tgin", "pa\nss");           // control chars in user/pass
-    CHECK(savePasswords(dir, pw));
-    auto pw3 = loadPasswords(dir);
-    CHECK(findPassword(pw3, "ex.com")->user == "lo gin");         // user sanitized
-    // ...the obfuscated password itself is hex (safe bytes) — a raw newline in the plaintext
-    // survives the round-trip through obfuscation
-    CHECK(deobfuscatePassword(findPassword(pw3, "ex.com")->passObf) == "pa\nss");
+    // old password store (read once to move it into the vault): decode, skip malformed lines, erase
+    CHECK(deobfuscatePassword("015e1417075944") == "s3cret!");
+    CHECK(deobfuscatePassword("").empty()); CHECK(deobfuscatePassword("zz").empty());
+    CHECK(detail::atomicWrite(dir + "/passwords.txt", "ex.com\tann\t015e1417075944\nno-tab\nonlyone\t\n"));
+    auto pw = loadPasswords(dir);
+    CHECK(pw.size() == 1); CHECK(pw[0].host == "ex.com" && pw[0].user == "ann");
+    CHECK(deobfuscatePassword(pw[0].passObf) == "s3cret!");
+    erasePasswords(dir); CHECK(loadPasswords(dir).empty());
+    erasePasswords(dir);                                           // nothing there: no complaint
 
     // settings: readerDark round-trip + default
     Settings sd; sd.readerDark = true;
@@ -206,16 +182,17 @@ int main() {
     CHECK(loadSettings(dir).autofillName == "a b c");             // control chars sanitized
 
     // settings: block / siteCss / bwFast / textBoost / settleFlash / autoRefreshSec round-trip + defaults
-    Settings sb; sb.block = false; sb.siteCss = false; sb.bwFast = true; sb.textBoost = false; sb.settleFlash = false; sb.autoRefreshSec = 60;
+    Settings sb; sb.block = false; sb.siteCss = false; sb.bwFast = true; sb.textBoost = false; sb.settleFlash = false; sb.fastJs = false; sb.autoRefreshSec = 60;
     CHECK(saveSettings(dir, sb));
     Settings sb2 = loadSettings(dir);
-    CHECK(!sb2.block); CHECK(!sb2.siteCss); CHECK(sb2.bwFast); CHECK(!sb2.textBoost); CHECK(!sb2.settleFlash);
+    CHECK(!sb2.block); CHECK(!sb2.siteCss); CHECK(sb2.bwFast); CHECK(!sb2.textBoost); CHECK(!sb2.settleFlash); CHECK(!sb2.fastJs);
     CHECK(sb2.autoRefreshSec == 60);
     CHECK(detail::atomicWrite(dir + "/settings.txt", "zoom=1.0\n"));
     Settings sb3 = loadSettings(dir);
     CHECK(sb3.block); CHECK(sb3.siteCss); CHECK(!sb3.bwFast);     // absent keys -> defaults
     CHECK(sb3.textBoost);                                         // textBoost defaults ON
     CHECK(sb3.settleFlash);                                       // settleFlash defaults ON
+    CHECK(sb3.fastJs);                                            // fastJs defaults ON
     CHECK(sb3.autoRefreshSec == 15);
 
     // loadSettings snaps autoRefreshSec to the fixed valid set {-1,0,15,30,60} (the settings page

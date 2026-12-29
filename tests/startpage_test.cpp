@@ -71,6 +71,9 @@ int main() {
     CHECK(has(sp, "Reader theme") && has(sp, "light"));   // theme row reflects the flag...
     Settings sd; sd.readerDark = true;
     CHECK(has(buildSettingsPage(sd), "dark"));
+    // saved passwords: off by default with no delete row; the row shows the vault's state otherwise
+    CHECK(has(sp, "rmweb:passwords")); CHECK(!has(sp, "rmweb:forget-passwords"));
+    CHECK(has(buildSettingsPage(sl, "locked"), "rmweb:forget-passwords"));
     CHECK(has(sp, "rmweb:toggle-dark"));                  // ...and its toggle command
     Settings sblk; sblk.block = false;
     CHECK(has(buildSettingsPage(sblk), "rmweb:toggle-block")); // blocking row present

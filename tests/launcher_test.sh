@@ -95,4 +95,36 @@ echo "$out" | grep -q "stale" || { echo "  FAIL: expected a stale-lock notice"; 
 want "systemctl stop xochitl"; want "systemctl start xochitl"
 [ -d "$R/.lock" ] && { echo "  FAIL: lock not released"; fails=$((fails+1)); }
 
+echo "case 11: AppLoad window: xochitl is never touched, the overlay is unmounted, Qt stays off the panel"
+setup
+{ echo '#!/bin/sh'; echo 'echo "app qpa=$QT_QPA_PLATFORM key=$QTFB_KEY" >> "'"$STUBLOG"'"'; } > "$R/bin/rmweb-wpeqt"
+QTFB_KEY=42 PATH="$STUBS:$PATH" RMWEB_ROOT="$R" XOCHITL_ACTIVE=1 sh "$LAUNCHER"
+nowant "systemctl"; want "app qpa=offscreen key=42"; want "umount /usr/libexec"
+[ -d "$R/.lock" ] && { echo "  FAIL: lock not released"; fails=$((fails+1)); }
+
+echo "case 12: AppLoad window closed with X (TERM): cleans up, still never touches xochitl"
+setup; APP_MODE=hang QTFB_KEY=42 PATH="$STUBS:$PATH" RMWEB_ROOT="$R" XOCHITL_ACTIVE=1 sh "$LAUNCHER" &
+LPID=$!; sleep 1; kill -TERM "$LPID" 2>/dev/null; wait "$LPID" 2>/dev/null
+nowant "systemctl"; want "umount /usr/libexec"
+[ -d "$R/.lock" ] && { echo "  FAIL: lock not released after TERM"; fails=$((fails+1)); }
+
+echo "case 13: the AppLoad entry lets go of xochitl's inherited display lock"
+if [ -d /proc/self/fd ] && [ ! -e /tmp/epd.lock ]; then   # needs Linux; never touches a real lock
+  setup; rm -f "$STUBS/systemctl"; : > /tmp/epd.lock; : > "$R/other"
+  make_stub systemd-run 'ls -l /proc/$$/fd >> "'"$STUBLOG"'"'
+  PATH="$STUBS:$PATH" RMWEB_ROOT="$R" sh "$ROOT_REPO/device/appload-entry.sh" 8>/tmp/epd.lock 9>"$R/other"
+  rm -f /tmp/epd.lock
+  nowant "epd.lock"; want "/other"
+else echo "  skipped (no /proc)"; fi
+
+echo "case 14: the AppLoad entry passes on one web address and nothing else"
+setup
+make_stub systemd-run 'for a in "$@"; do echo "arg=<$a>" >> "'"$STUBLOG"'"; done'
+entry() { : > "$STUBLOG"; PATH="$STUBS:$PATH" RMWEB_ROOT="$R" sh "$ROOT_REPO/device/appload-entry.sh" "$@"; }
+entry 'https://example.com/a?b=1&c=$(touch x);d' /tmp/evil
+want 'arg=<https://example.com/a?b=1&c=$(touch x);d>'; nowant "evil"
+entry 'file:///etc/passwd'; nowant "passwd"; want "arg=<$R/rmweb>"
+entry '--user'; nowant "arg=<--user>"
+entry; want "arg=<$R/rmweb>"; nowant "arg=<>"
+
 if [ "$fails" = 0 ]; then echo "launcher_test: OK"; else echo "launcher_test: $fails FAIL"; exit 1; fi

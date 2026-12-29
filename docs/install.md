@@ -27,6 +27,27 @@ above. The user profile lives in `/home/root/.rmweb` and survives the reinstall 
 kept in the app dir, is lost). To build the archive yourself instead:
 `./scripts/build-wpeqt.sh && ./scripts/package.sh`, then the same two steps with `dist/rmweb-0.9.7.tar.gz`.
 
+### OS 3.29
+
+The published v0.9.7 archive does not start on OS 3.29 (`libicudata.so.74: cannot open shared object
+file`, [issue #5](https://github.com/exp78/rmweb/issues/5)): that release replaced ICU 74 and
+`libxml2.so.2` with newer, incompatible versions. Do not symlink the new files to the old names.
+Repack the archive with the missing libraries instead (no SDK or Docker, about a minute):
+
+```sh
+./scripts/repack-release.sh rmweb-0.9.7.tar.gz     # writes dist/rmweb-0.9.7+os3.29.tar.gz
+```
+
+Then install that file as above. The libraries go into rmweb's own `lib/`; the system's stay untouched.
+To check the result before installing, copy the tablet's `/usr/lib` and `/lib` to the computer and run
+`./scripts/check-bundle-libs.py <unpacked bundle> --system <copy of /usr/lib> --system <copy of /lib>`.
+
+### Rebuild only the app
+
+`scripts/stage-from-release.sh <release.tar.gz> <wpewebkit-2.48.5.tar.xz>` prepares WebKit's headers and the
+release's libraries, so `scripts/build-wpeqt.sh` can compile the app without building WebKit (needs the
+`rmweb-sdk` image). Package it with `RMWEB_APP=build/rmweb-wpeqt scripts/repack-release.sh <release.tar.gz>`.
+
 ## Build + deploy from source (dev host)
 
 Prereqs: a `linux/arm64` Docker engine (on macOS: colima + docker-buildx) and the reMarkable Yocto
@@ -49,11 +70,47 @@ ssh root@10.11.99.1 '/home/root/rmweb/install.sh'
 - From the device shell:  `/home/root/rmweb/rmweb [URL]`
 - From the home screen:    tap the **rmweb** icon in the AppLoad launcher (requires XOVI + AppLoad; see below).
 
-The browser takes over the screen (xochitl is stopped). Tap the **⏻** button at the right of the toolbar
+**From the icon**, rmweb opens as an AppLoad window, like KOReader: xochitl keeps running, finger and pen
+both work, and quitting (⏻ twice, or AppLoad's own X) just closes the window. PDF/EPUB downloads show up
+in the library after xochitl's next start, or right away with the optional
+[rm-librarian](https://github.com/rmitchellscott/rm-librarian) XOVI extension (it needs xovi-message-broker).
+
+**From the shell**, the browser takes over the screen (xochitl is stopped), finger only. Tap the **⏻** button at the right of the toolbar
 to quit - xochitl (your normal reMarkable UI) comes back automatically, WITH XOVI/AppLoad if they were
 running. xochitl is restored on exit, crash, or a caught signal (the launcher traps EXIT/TERM/INT/HUP).
 The one exception: SIGKILL (`kill -9`) to the launcher itself cannot be trapped - xochitl then stays
 stopped (screen left black / on the frozen browser frame) until a reboot, which always restores it.
+
+## Saved passwords
+
+Off until you choose a PIN: Settings -> Saved passwords. rmweb then saves the logins you type and fills
+them in on the same site. It asks for the PIN once each time you open it.
+
+- Logins are kept in `vault.bin` in the profile, encrypted with AES-256-GCM under a key derived from the PIN.
+- The PIN needs at least 6 characters. Use letters too: someone who copies the file can try PINs on
+  their own computer, where the limit on wrong tries does not apply.
+- After 5 wrong PINs you have to wait, 60 s at first and up to an hour.
+- A forgotten PIN cannot be recovered. "Delete all saved passwords" lets you start again.
+- Cookies are not covered: `cookies.sqlite`, which keeps you signed in to sites, is not encrypted.
+- A `passwords.txt` from 0.9.7 or earlier is moved into the encrypted file when you choose a PIN, then erased.
+
+## Saving pages to Readeck
+
+Settings -> Save pages to Readeck, then type the address of your Readeck server (0.23 tested). Readeck's own
+page opens: sign in and approve rmweb. A box button then appears in the toolbar; tapping it saves the page
+on the screen, and the box shows a tick once Readeck has it.
+
+- rmweb sends the text as it is in the browser, so articles you can read while signed in are saved in full.
+  Your Readeck server fetches the pictures itself, so pictures that need a sign-in can be missing.
+- In reader mode the original page is saved, not the reader view.
+- `readeck.txt` in the profile holds an access key, not your password. The key is not encrypted. It can add,
+  change and delete bookmarks but not read them. "Disconnect" withdraws it; you can also remove it in Readeck, in your profile.
+- Without `https://` in front, an address is taken as https; a plain IP address is taken as http.
+
+## Reader mode for some sites
+
+A link tapped in a PDF opens in reader mode when its site is listed in `/home/root/.rmweb/reader-sites`, one
+name per line (`example.com` also covers `www.example.com`). The Reader button shows the original page.
 
 ## Home-screen icon (optional, layer B: XOVI + AppLoad)
 

@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-# Build + run ALL pure-logic host unit tests (no device, no SDK). clang++ C++17.
+# Build + run ALL pure-logic host unit tests (no device, no SDK). clang++ C++17 + OpenSSL 3.
 cd "$(dirname "$0")/.."
 mkdir -p build
 fail=0
 for t in tests/*_test.cpp; do
   name="$(basename "$t" .cpp)"
-  if clang++ -std=c++17 -Wall -Wextra -o "build/$name" "$t"; then
+  flags=()
+  if [ "$name" = vault_test ] || [ "$name" = readeck_test ]; then   # vault.h needs OpenSSL 3
+    read -r -a flags <<< "$(PKG_CONFIG_PATH="${PKG_CONFIG_PATH:-}:/opt/homebrew/opt/openssl@3/lib/pkgconfig" pkg-config --cflags --libs libcrypto)"
+  fi
+  if clang++ -std=c++17 -Wall -Wextra -o "build/$name" "$t" ${flags[@]+"${flags[@]}"}; then
     "./build/$name" || { echo "FAIL (runtime): $name"; fail=1; }
   else
     echo "FAIL (compile): $name"; fail=1

@@ -24,6 +24,12 @@ dependencies (see scripts/bundle.sh):
 * libpsl (https://github.com/rockdaboot/libpsl) — MIT (Public Suffix List).
 * libwebp (https://chromium.googlesource.com/webm/libwebp) — BSD-3-Clause.
 * libxkbcommon (https://xkbcommon.org) — MIT/X11.
+* ICU 74.2 (https://icu.unicode.org) — Unicode License / MIT, Copyright (c) 1991-2022
+  Unicode, Inc. Ubuntu 24.04 arm64 build (libicu74 74.2-1ubuntu3.3).
+* libxml2 2.9.14 (https://gitlab.gnome.org/GNOME/libxml2) — MIT, Copyright (c) 1998-2017
+  Daniel Veillard; parts ISC. Ubuntu 24.04 arm64 build
+  (libxml2 2.9.14+dfsg-1.3ubuntu3.10).
+  Full copyright and licence texts of both: share/licenses/ in the bundle.
 * LLVM / libLLVM (https://llvm.org) — Apache-2.0 with LLVM-exception (llvmpipe JIT).
 
 Vendored components (source shipped in this repo)
@@ -44,6 +50,8 @@ Iconography
 
 Device-side integration (not shipped, documented only)
 ------------------------------------------------------
+* AppLoad window mode and scripts/stage-from-release.sh are adapted from
+  snydersaurus/rmweb (https://github.com/snydersaurus/rmweb) — MIT.
 * XOVI + AppLoad by asivery (https://github.com/asivery) — used on-device to
   place rmweb in the stock launcher. See docs/install.md for versions.
 

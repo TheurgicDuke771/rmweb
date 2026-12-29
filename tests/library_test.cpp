@@ -272,6 +272,34 @@ int main() {
         CHECK(seen.size() == 10000);
     }
 
+    // rescanLibrary: a stand-in for xovi-message-broker answers over two pipes
+    {
+        const std::string in = tmp.path + "/mb", out = tmp.path + "/mb-out";
+        CHECK(!rescanLibrary(100, in, out));                     // no broker at all
+        CHECK(mkfifo(in.c_str(), 0600) == 0 && mkfifo(out.c_str(), 0600) == 0);
+        CHECK(!rescanLibrary(100, in, out));                     // pipes left behind, nobody listening
+        auto ask = [&](const char *answer) {
+            std::string got;
+            std::thread broker([&] {
+                char b[64] = {};
+                const int i = open(in.c_str(), O_RDONLY);
+                const ssize_t n = read(i, b, sizeof b); close(i);
+                if (n > 0) got.assign(b, static_cast<size_t>(n));
+                if (!answer) return;                             // Librarian missing: no answer
+                const int o = open(out.c_str(), O_WRONLY);
+                CHECK(write(o, answer, std::strlen(answer)) > 0); close(o);
+            });
+            const bool ok = rescanLibrary(answer ? 5000 : 200, in, out);
+            broker.join();
+            CHECK(got == ">erescanLibrary:\n");
+            return ok;
+        };
+        CHECK(ask("1"));
+        CHECK(ask("0"));                                         // already listed
+        CHECK(!ask("ERROR: library not ready"));
+        CHECK(!ask(nullptr));
+    }
+
     if (fails == 0) std::printf("library_test: OK\n");
     return fails ? 1 : 0;
 }

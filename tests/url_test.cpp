@@ -52,6 +52,19 @@ int main() {
     CHECK(hostFromUrl("ex.com/path") == "ex.com");           // scheme-less
     CHECK(hostFromUrl("") == "");
     CHECK(hostFromUrl("https://") == "");
+
+    // hostListed (sites that open in reader mode)
+    const std::string sites = "# my sites\n example.com \nNews.org # daily\r\n\n";
+    CHECK(hostListed(sites, "https://example.com/a"));
+    CHECK(hostListed(sites, "https://www.Example.com:443/a"));   // subdomain, port, case
+    CHECK(hostListed(sites, "http://news.org"));                 // comment and CR after the name
+    CHECK(!hostListed(sites, "https://notexample.com/"));
+    CHECK(!hostListed(sites, "https://example.com.evil.net/"));
+    CHECK(!hostListed(sites, "https://evil.net/example.com"));
+    CHECK(!hostListed(sites, "file:///home/root/x.html"));
+    CHECK(!hostListed("", "https://example.com/"));
+    CHECK(!hostListed("example.com", ""));
+    CHECK(hostListed("example.com", "https://example.com"));     // no newline at the end
     if (fails == 0) std::printf("url_test: OK\n");
     return fails ? 1 : 0;
 }

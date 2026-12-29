@@ -44,6 +44,15 @@ if [ -d /home/root/xovi ] && [ -f "$R/appload/rmweb/external.manifest.json" ]; t
      && cp "$R/appload/rmweb/icon.png" "$APP_DIR/icon.png" 2>/dev/null \
      && chmod +x "$R/appload-entry.sh" 2>/dev/null; then
     echo "[install] registered rmweb icon in $APP_DIR (start XOVI with: /home/root/xovi/start)"
+    # Web links tapped in a PDF: needs the qt-resource-rebuilder and qt-command-executor add-ons.
+    QMD_DIR=/home/root/xovi/exthome/qt-resource-rebuilder
+    if [ -d "$QMD_DIR" ] && [ -f /home/root/xovi/extensions.d/qt-command-executor.so ] \
+       && [ -f "$R/xochitl/rmweb-links.qmd" ] && [ -f "$R/bin/pdf-link" ]; then
+      chmod +x "$R/bin/pdf-link"
+      sed "s|/home/root/rmweb|$R|g" "$R/xochitl/rmweb-links.qmd" > "$QMD_DIR/rmweb-links.qmd" 2>/dev/null \
+        && echo "[install] web links in PDFs open in rmweb (after the next /home/root/xovi/start)" \
+        || echo "[install] WARN: could not write $QMD_DIR/rmweb-links.qmd"
+    fi
   else
     echo "[install] WARN: could not write $APP_DIR — icon not registered"
   fi

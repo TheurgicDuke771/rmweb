@@ -13,6 +13,8 @@
 #include <cctype>
 #include <cstring>
 #include <chrono>
+#include <mutex>
+#include <thread>
 #include <random>
 #include <unistd.h>
 #include <fcntl.h>
@@ -250,6 +252,40 @@ inline bool importDocument(const std::string &xochitlDir, const std::string &src
         "\"lastOpenedPage\":0,\"parent\":\"\",\"pinned\":false,\"type\":\"DocumentType\","
         "\"visibleName\":\"" + jsonEscape(name) + "\"}\n";
     if (!detail::atomicWrite(metadataF, metadata)) { cleanup(); return fail("write " + metadataF + " failed"); }
+    return true;
+}
+
+// Ask a running xochitl to list documents added behind its back, through the optional rm-librarian
+// XOVI extension and xovi-message-broker's pipes. Blocks up to timeoutMs, so call it off the main
+// threads. True only when the library answered with a count; false = extension missing or library not
+// ready, and the document shows up after xochitl's next start instead.
+inline bool rescanLibrary(int timeoutMs = 8000, const std::string &inPipe = "/run/xovi-mb",
+                          const std::string &outPipe = "/run/xovi-mb-out") {
+    static std::mutex one;   // the answer pipe is shared: one request at a time
+    std::lock_guard<std::mutex> lock(one);
+    // Open the answer pipe first: the broker's thread blocks until its answer has a reader.
+    const int out = open(outPipe.c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (out < 0) return false;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    auto waitMore = [&end] {
+        if (std::chrono::steady_clock::now() >= end) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        return true;
+    };
+    int in;   // ENXIO = the broker is between two commands
+    while ((in = open(inPipe.c_str(), O_WRONLY | O_NONBLOCK | O_CLOEXEC)) < 0 && errno == ENXIO && waitMore()) {}
+    char buf[256];
+    while (in >= 0 && read(out, buf, sizeof buf) > 0) {}   // drop an answer nobody collected
+    static const char cmd[] = ">erescanLibrary:\n";
+    const ssize_t len = static_cast<ssize_t>(sizeof cmd - 1);
+    const bool sent = in >= 0 && write(in, cmd, sizeof cmd - 1) == len;
+    if (in >= 0) close(in);
+    ssize_t n = -1;
+    while (sent && (n = read(out, buf, sizeof buf)) <= 0 && waitMore()) {}
+    close(out);
+    if (n <= 0) return false;
+    for (ssize_t i = 0; i < n; ++i)   // a count, or "ERROR: ..."
+        if (buf[i] != '\n' && !std::isdigit(static_cast<unsigned char>(buf[i]))) return false;
     return true;
 }
 
