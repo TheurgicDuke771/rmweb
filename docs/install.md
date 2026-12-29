@@ -107,6 +107,11 @@ on the screen, and the box shows a tick once Readeck has it.
   change and delete bookmarks but not read them. "Disconnect" withdraws it; you can also remove it in Readeck, in your profile.
 - Without `https://` in front, an address is taken as https; a plain IP address is taken as http.
 
+## Reader mode for some sites
+
+A link tapped in a PDF opens in reader mode when its site is listed in `/home/root/.rmweb/reader-sites`, one
+name per line (`example.com` also covers `www.example.com`). The Reader button shows the original page.
+
 ## Home-screen icon (optional, layer B: XOVI + AppLoad)
 
 The icon needs the community extension stack on the device: **XOVI** (LD_PRELOAD hook framework) +

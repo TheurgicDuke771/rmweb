@@ -1989,6 +1989,39 @@ private:
         if (!self) return;
         qInfo("[reader] readerable=%d", can);
         Q_EMIT self->readerableChanged(can);
+        const bool open = std::exchange(self->m_autoReader, false);
+        if (open && can) self->autoReader(-1, 0, 1);
+    }
+    // Reader mode by itself: a site may add the full article for subscribers after the load, and the reader
+    // takes the page as it is. So wait until the paragraphs have kept their length for 2 s, at most 10 s.
+    // Given up when the reader turns a page, taps Reader or goes elsewhere first.
+    void autoReader(int chars, int same, int look) {
+        struct Look { WpeEngine *self; guint gen; int chars, same, look; };
+        GSource *s = g_timeout_source_new(500);
+        g_source_set_callback(s, [](gpointer d) -> gboolean {
+            auto *k = static_cast<Look*>(d);
+            WpeEngine *e = k->self;
+            if (!e->m_view || e->m_loadGen != k->gen || e->m_userScrolled || e->m_readerMode || e->m_readerApplying)
+                return G_SOURCE_REMOVE;
+            webkit_web_view_evaluate_javascript(e->m_view,
+                "[...document.querySelectorAll('p')].reduce(function(n,p){return n+p.textContent.length},0)", -1,
+                nullptr, nullptr, e->m_cancel, [](GObject *obj, GAsyncResult *res, gpointer data) {
+                    std::unique_ptr<Look> k(static_cast<Look*>(data));
+                    bool cancelled; JSCValue *v = finishJsEval(obj, res, &cancelled);
+                    if (cancelled) return;
+                    const int n = v && jsc_value_is_number(v) ? jsc_value_to_int32(v) : -1;
+                    if (v) g_object_unref(v);
+                    WpeEngine *e = k->self;
+                    if (e->m_loadGen != k->gen || e->m_userScrolled || e->m_readerMode || e->m_readerApplying) return;
+                    const int same = n == k->chars ? k->same + 1 : 0;
+                    if (same < 4 && k->look < 20) { e->autoReader(n, same, k->look + 1); return; }
+                    qInfo("[reader] opening by itself after %d looks, %d characters", k->look, n);
+                    e->applyReader();
+                }, new Look(*k));
+            return G_SOURCE_REMOVE;
+        }, new Look{ this, m_loadGen, chars, same, look }, [](gpointer d) { delete static_cast<Look*>(d); });
+        g_source_attach(s, m_ctx);
+        g_source_unref(s);
     }
 
     // After a load finishes, wait a grace period (let a slow SPA populate) then check whether the page rendered
@@ -2132,6 +2165,9 @@ private:
             rmweb::detail::atomicWrite(path, html);
             webkit_web_view_load_uri(m_view, ("file://" + path).c_str());
         } else {
+            // Opened with an address (a link tapped in a PDF): sites listed in the profile's "reader-sites"
+            // go straight to reader mode. This first page only; the Reader button leads back to the original.
+            m_autoReader = rmweb::hostListed(slurp(m_profileDir + "/reader-sites"), m_url.toStdString());
             webkit_web_view_load_uri(m_view, m_url.toUtf8().constData());
         }
         qInfo("[t] load dispatched @%.0fms", msSince(m_startUs));
@@ -2798,6 +2834,7 @@ private:
     bool m_renderingState = false; // true while compositing (LOAD_FINISHED -> first-content or renderFailed)
     bool m_readerMode = false;     // reader view currently applied (vs the original page)
     bool m_readerApplying = false; // an applyReader() JS eval is in flight (gates re-entrant Reader taps)
+    bool m_autoReader = false;     // show the first page in reader mode once it has loaded (see loadInitial)
     std::string m_readabilityJs;   // vendored Readability.js, lazily slurped + cached
     std::string m_readerableJs;    // vendored isProbablyReaderable, lazily slurped + cached
     double m_dpr = 2.0;            // panel-px -> CSS-px divisor (for elementFromPoint link hit-testing)

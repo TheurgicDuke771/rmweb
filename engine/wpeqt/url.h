@@ -58,6 +58,27 @@ inline std::string hostFromUrl(const std::string& url) {
     return h;
 }
 
+// Is the host of `url` in `list` (one host per line, '#' starts a comment)? "example.com" also covers its
+// subdomains, never "notexample.com". For the per-site choices kept in the profile folder.
+inline bool hostListed(const std::string& list, const std::string& url) {
+    auto lower = [](std::string s) { for (char& c : s) c = char(std::tolower((unsigned char)c)); return s; };
+    std::string h = lower(hostFromUrl(url));
+    h = h.substr(0, h.find(':'));
+    if (h.empty()) return false;
+    for (size_t i = 0; i < list.size();) {
+        const size_t nl = std::min(list.find('\n', i), list.size());
+        std::string s = list.substr(i, nl - i);
+        i = nl + 1;
+        s = s.substr(0, s.find('#'));
+        s.erase(std::remove_if(s.begin(), s.end(), [](unsigned char c) { return std::isspace(c); }), s.end());
+        s = lower(s);
+        if (s.empty()) continue;
+        if (h == s || (h.size() > s.size() && h[h.size() - s.size() - 1] == '.'
+                       && h.compare(h.size() - s.size(), s.size(), s) == 0)) return true;
+    }
+    return false;
+}
+
 // Percent-decode ("a%20b" -> "a b") — used on rmweb: command payloads, whose non-ASCII bytes the
 // WebKit URL parser percent-encodes when resolving the start-page link. '+' stays literal (these
 // are URL bytes, not form data); an invalid/truncated % sequence passes through untouched.
