@@ -1,0 +1,31 @@
+; Open a web link in rmweb: AppLoadLauncher.launchApplication("rmweb-link", [url], {}, false).
+; Used by rmweb-links.qmd (PDFs) and rmweb-koreader.qmd. AppLoad itself knows no app called rmweb-link and
+; ignores the request. If rmweb is open, its window comes to the front and gets the address; otherwise it starts.
+; Goes to /home/root/xovi/exthome/qt-resource-rebuilder/. Needs AppLoad.
+; Checked against OS 3.29.1.0, AppLoad 0.6.0.
+AFFECT /appload/qml/appload.qml
+    TRAVERSE Rectangle#_appLoadView
+        LOCATE AFTER ALL
+        INSERT {
+            Item { id: rmwebShelf }
+            Connections {
+                target: AppLoadLauncher
+                function onRequestLaunch(id, args, env, windowed) {
+                    if (id !== "rmweb-link") return;
+                    const shelf = _appLoadView.absoluteRoot;
+                    for (let i = 0; i < shelf.children.length; i++) {
+                        const win = shelf.children[i];
+                        if (win.appName !== "rmweb" || !(win.appPid > 0)) continue;
+                        library.launchExternal("external::rmweb", -1, args, { "RMWEB_HANDOVER": "1" });
+                        win.minimized = false;
+                        win.parent = rmwebShelf;
+                        win.parent = shelf;
+                        win.windowCanvas.forceActiveFocus();
+                        return;
+                    }
+                    AppLoadLauncher.launchApplication("external::rmweb", args, {}, false);
+                }
+            }
+        }
+    END TRAVERSE
+END AFFECT

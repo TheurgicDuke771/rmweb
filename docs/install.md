@@ -112,6 +112,14 @@ on the screen, and the box shows a tick once Readeck has it.
 A link tapped in a PDF opens in reader mode when its site is listed in `/home/root/.rmweb/reader-sites`, one
 name per line (`example.com` also covers `www.example.com`). The Reader button shows the original page.
 
+## Links in KOReader
+
+When KOReader runs from AppLoad, `install.sh` adds a small KOReader plugin: tapping a web link in a book then
+offers "Open in rmweb". KOReader stays open behind the browser. It needs the xovi-message-broker extension,
+and works after the next `/home/root/xovi/start`. Close KOReader and all other AppLoad windows before that
+command: with one open, xochitl can crash and the tablet reboots. If rmweb is already open, the link opens in
+that window; the same goes for links tapped in a PDF. The plugin also hides "Add to Wallabag" as long as no Wallabag server is set up.
+
 ## Home-screen icon (optional, layer B: XOVI + AppLoad)
 
 The icon needs the community extension stack on the device: **XOVI** (LD_PRELOAD hook framework) +

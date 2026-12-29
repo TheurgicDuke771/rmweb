@@ -44,14 +44,27 @@ if [ -d /home/root/xovi ] && [ -f "$R/appload/rmweb/external.manifest.json" ]; t
      && cp "$R/appload/rmweb/icon.png" "$APP_DIR/icon.png" 2>/dev/null \
      && chmod +x "$R/appload-entry.sh" 2>/dev/null; then
     echo "[install] registered rmweb icon in $APP_DIR (start XOVI with: /home/root/xovi/start)"
-    # Web links tapped in a PDF: needs the qt-resource-rebuilder and qt-command-executor add-ons.
     QMD_DIR=/home/root/xovi/exthome/qt-resource-rebuilder
+    # Opens a link in rmweb, in the open window if there is one. The two add-ons below use it.
+    [ -d "$QMD_DIR" ] && { cp "$R/xochitl/rmweb-open.qmd" "$QMD_DIR/rmweb-open.qmd" 2>/dev/null \
+      || echo "[install] WARN: could not write $QMD_DIR/rmweb-open.qmd"; }
+    # Web links tapped in a PDF: needs the qt-resource-rebuilder and qt-command-executor add-ons.
     if [ -d "$QMD_DIR" ] && [ -f /home/root/xovi/extensions.d/qt-command-executor.so ] \
        && [ -f "$R/xochitl/rmweb-links.qmd" ] && [ -f "$R/bin/pdf-link" ]; then
       chmod +x "$R/bin/pdf-link"
       sed "s|/home/root/rmweb|$R|g" "$R/xochitl/rmweb-links.qmd" > "$QMD_DIR/rmweb-links.qmd" 2>/dev/null \
         && echo "[install] web links in PDFs open in rmweb (after the next /home/root/xovi/start)" \
         || echo "[install] WARN: could not write $QMD_DIR/rmweb-links.qmd"
+    fi
+    # "Open in rmweb" in KOReader's link popup: needs xovi-message-broker and KOReader in AppLoad.
+    KO_DIR=/home/root/xovi/exthome/appload/koreader/plugins
+    if [ -d "$QMD_DIR" ] && [ -f /home/root/xovi/extensions.d/xovi-message-broker.so ] && [ -d "$KO_DIR" ] \
+       && [ -f "$R/xochitl/rmweb-koreader.qmd" ] && [ -f "$R/koreader/rmweb.koplugin/main.lua" ]; then
+      mkdir -p "$KO_DIR/rmweb.koplugin" 2>/dev/null \
+        && cp "$R/koreader/rmweb.koplugin/_meta.lua" "$R/koreader/rmweb.koplugin/main.lua" "$KO_DIR/rmweb.koplugin/" 2>/dev/null \
+        && cp "$R/xochitl/rmweb-koreader.qmd" "$QMD_DIR/rmweb-koreader.qmd" 2>/dev/null \
+        && echo "[install] KOReader's link popup gets \"Open in rmweb\" (after the next /home/root/xovi/start)" \
+        || echo "[install] WARN: could not add the rmweb button to KOReader"
     fi
   else
     echo "[install] WARN: could not write $APP_DIR — icon not registered"

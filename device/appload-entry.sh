@@ -15,12 +15,20 @@ for f in /proc/$$/fd/*; do
   esac
 done
 R="${RMWEB_ROOT:-/home/root/rmweb}"
-# A link tapped in a PDF arrives as the first argument (device/xochitl/rmweb-links.qmd). It is untrusted:
+# A link tapped in a PDF or in KOReader arrives as the first argument (device/xochitl/rmweb-open.qmd). It is untrusted:
 # take one http(s) address and nothing else (rmweb's second argument would be a file to write).
 case "${1:-}" in
   [Hh][Tt][Tt][Pp]://?*|[Hh][Tt][Tt][Pp][Ss]://?*) set -- "$1" ;;
   *) set -- ;;
 esac
+# rmweb is open already: device/xochitl/rmweb-open.qmd has brought its window to the front and only wants the
+# address passed on. Never start anything here: without a window of its own, rmweb would stop xochitl.
+if [ -n "${RMWEB_HANDOVER:-}" ]; then
+  L="$R/.lock"
+  { [ $# = 1 ] && kill -0 "$(cat "$L/pid" 2>/dev/null)" 2>/dev/null; } || exit 1
+  printf '%s\n' "$1" > "$L/open.new" && mv "$L/open.new" "$L/open"
+  exit
+fi
 if command -v systemd-run >/dev/null 2>&1; then
   exec systemd-run --unit=rmweb-appload --scope --quiet "$R/rmweb" "$@"
 fi

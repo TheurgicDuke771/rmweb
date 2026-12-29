@@ -15,6 +15,15 @@ inline std::string normalizeUrl(std::string s) {
     return s;
 }
 
+// One http(s) address and nothing else — for addresses that come from outside rmweb.
+inline bool isWebUrl(const std::string& s) {
+    std::string h = s.substr(0, 8);
+    for (char& c : h) c = char(std::tolower((unsigned char)c));
+    const size_t start = h.rfind("http://", 0) == 0 ? 7 : h == "https://" ? 8 : 0;
+    return start && s.size() > start && s[start] != '/' && s.size() <= 8192
+        && std::none_of(s.begin(), s.end(), [](unsigned char c) { return c <= ' ' || c == 127; });
+}
+
 // Address-bar classifier: does the input look like a navigable URL (vs a search query)? Anything
 // scheme'd qualifies; otherwise a single whitespace-free token containing a dot (host.tld),
 // localhost[*], or host:port (intranet names).

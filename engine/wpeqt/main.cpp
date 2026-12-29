@@ -1110,6 +1110,15 @@ public Q_SLOTS:
     // Safe to call from the GUI thread (g_main_context_invoke_full is MT-safe); main()'s tap router and signal wires call these.
     void loadUrl(const QString &u) { const std::string s = rmweb::normalizeUrl(u.toStdString());
         marshalToCtx([this, s] { m_expectUserNav = true; if (m_view) webkit_web_view_load_uri(m_view, s.c_str()); }); }
+    // A link handed over from outside (tapped in a PDF or in KOReader while rmweb is open). Like the address
+    // rmweb is started with: sites in the profile's "reader-sites" go straight to reader mode.
+    void openLink(const QString &u) {
+        marshalToCtx([this, u] {
+            if (!m_initialDone) { m_url = u; return; }   // still starting up: open this one instead
+            m_autoReader = opensInReader(u);
+            loadUrl(u);
+        });
+    }
     void goHome() {
         // Marshalled: reads/writes m_bookmarks and m_history, which the worker-thread LOAD_FINISHED also touches.
         marshalToCtx([this] {
@@ -2154,7 +2163,11 @@ private:
         }
     }
 
+    bool opensInReader(const QString &url) const {
+        return rmweb::hostListed(slurp(m_profileDir + "/reader-sites"), url.toStdString());
+    }
     void loadInitial() {
+        m_initialDone = true;
         if (m_url.isEmpty()) {
             // No URL given: show the start page (bookmarks + recent history). goHome() is already
             // marshalled to the worker context via marshalToCtx, which is safe to call from here
@@ -2167,7 +2180,7 @@ private:
         } else {
             // Opened with an address (a link tapped in a PDF): sites listed in the profile's "reader-sites"
             // go straight to reader mode. This first page only; the Reader button leads back to the original.
-            m_autoReader = rmweb::hostListed(slurp(m_profileDir + "/reader-sites"), m_url.toStdString());
+            m_autoReader = opensInReader(m_url);
             webkit_web_view_load_uri(m_view, m_url.toUtf8().constData());
         }
         qInfo("[t] load dispatched @%.0fms", msSince(m_startUs));
@@ -2834,7 +2847,8 @@ private:
     bool m_renderingState = false; // true while compositing (LOAD_FINISHED -> first-content or renderFailed)
     bool m_readerMode = false;     // reader view currently applied (vs the original page)
     bool m_readerApplying = false; // an applyReader() JS eval is in flight (gates re-entrant Reader taps)
-    bool m_autoReader = false;     // show the first page in reader mode once it has loaded (see loadInitial)
+    bool m_autoReader = false;     // show this page in reader mode once it has loaded (see loadInitial, openLink)
+    bool m_initialDone = false;    // loadInitial() ran (worker thread only)
     std::string m_readabilityJs;   // vendored Readability.js, lazily slurped + cached
     std::string m_readerableJs;    // vendored isProbablyReaderable, lazily slurped + cached
     double m_dpr = 2.0;            // panel-px -> CSS-px divisor (for elementFromPoint link hit-testing)
@@ -3224,6 +3238,11 @@ public:
         if (m_settleOn && m_settleFullMs > 0 && !m_bwFast) m_settleFlash.start(m_settleFullMs);
         scheduleDirty(editZones(), /*guardTouch=*/false);
     }
+    void cancelEdit() {
+        const bool pin = m_editing && !m_editPrompt.isEmpty();
+        endEdit();                                       // discard typed text; keep m_addr
+        if (pin) Q_EMIT pinCancelled();
+    }
     void clearEditBuf() {
         if (!m_editing || m_editBuf.isEmpty()) return;
         m_editBuf.clear();
@@ -3264,12 +3283,7 @@ public:
                 scheduleDirty(kbZone(), /*guardTouch=*/false);   // echo field + keys only
                 m_kbFlush.start(kKbFlushMs);
                 return;
-            case rmweb::KeyKind::Cancel: {
-                const bool pin = !m_editPrompt.isEmpty();
-                endEdit();                                       // discard typed text; keep m_addr
-                if (pin) Q_EMIT pinCancelled();
-                return;
-            }
+            case rmweb::KeyKind::Cancel: cancelEdit(); return;
             case rmweb::KeyKind::Go: {
                 m_kbFlush.stop();
                 // Field mode commits the RAW buffer (spaces are meaningful in text); URL mode trims.
@@ -4697,6 +4711,22 @@ int main(int argc, char **argv) {
               std::_Exit(0);
           });
           termPoll->start(100); }
+
+        // Links tapped elsewhere while rmweb is open: device/appload-entry.sh leaves the address in this file.
+        if (const char *of = getenv("RMWEB_OPEN_FILE"); of && *of) {
+            auto *openPoll = new QTimer(&app);
+            QObject::connect(openPoll, &QTimer::timeout, &app, [&engine, view, path = std::string(of)]{
+                if (access(path.c_str(), F_OK) != 0 || g_termDraining) return;
+                const std::string u = rmweb::normalizeUrl(slurp(path));
+                unlink(path.c_str());
+                if (!rmweb::isWebUrl(u)) { qWarning("[open] refused: not a web address"); return; }
+                qInfo("[open] link from outside");
+                view->cancelEdit();
+                view->forceNextContent();
+                engine.openLink(QString::fromStdString(u));
+            });
+            openPoll->start(300);
+        }
 
         // DIAG: GUI event-loop heartbeat. If these "[gui] tick" lines stop, the GUI thread is blocked
         // (e.g. inside present()/swapBuffers) and queued frameReady deliveries stall -> content never paints.

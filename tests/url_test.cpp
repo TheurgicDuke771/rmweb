@@ -65,6 +65,17 @@ int main() {
     CHECK(!hostListed("", "https://example.com/"));
     CHECK(!hostListed("example.com", ""));
     CHECK(hostListed("example.com", "https://example.com"));     // no newline at the end
+    // isWebUrl: addresses handed over from outside
+    CHECK(isWebUrl("https://example.com/a?b=1:2"));
+    CHECK(isWebUrl("HTTP://Example.com"));
+    CHECK(!isWebUrl("https://"));
+    CHECK(!isWebUrl("https:///etc/passwd"));
+    CHECK(!isWebUrl("file:///etc/passwd"));
+    CHECK(!isWebUrl("rmweb:settings"));
+    CHECK(!isWebUrl("https://a.org/ b"));
+    CHECK(!isWebUrl("https://a.org/\nhttps://b.org"));
+    CHECK(!isWebUrl("https://a.org/" + std::string(9000, 'x')));
+    CHECK(!isWebUrl(""));
     if (fails == 0) std::printf("url_test: OK\n");
     return fails ? 1 : 0;
 }

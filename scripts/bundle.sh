@@ -48,7 +48,7 @@ chmod +x "$B/rmweb" "$B/install.sh" "$B/appload-entry.sh"
 cp VERSION "$B/VERSION"   # single source of truth: the repo-root VERSION file
 [ -d device/appload ] && cp -a device/appload "$B/"
 # Web links in PDFs: the xochitl add-on and its lookup tool (scripts/build-pdf-link.sh).
-cp -a device/xochitl "$B/"
+cp -a device/xochitl device/koreader "$B/"   # koreader/: the button in KOReader's link popup
 [ -f build/pdf-link ] && cp -a build/pdf-link "$B/bin/" || echo "[bundle] WARN: build/pdf-link missing — run scripts/build-pdf-link.sh"
 [ -f device/icon.svg ] && cp -a device/icon.svg "$B/"
 # ICU 74 + libxml2.so.2: OS 3.29 has only newer, incompatible versions (issue #5).

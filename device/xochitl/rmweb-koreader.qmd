@@ -1,0 +1,25 @@
+; Start rmweb for a web link tapped in KOReader (device/koreader/rmweb.koplugin).
+; The plugin writes the address to xovi-message-broker's pipe. The listener sits in AppLoad's own page:
+; it exists once and all the time.
+; Goes to /home/root/xovi/exthome/qt-resource-rebuilder/. Needs rmweb-open.qmd, AppLoad
+; and xovi-message-broker.
+; Checked against OS 3.29.1.0, AppLoad 0.6.0.
+; Note: no two slashes in a row inside strings or patterns below, qmldiff takes them for a comment.
+AFFECT /appload/qml/appload.qml
+    IMPORT net.asivery.XoviMessageBroker 2.0
+    TRAVERSE Rectangle#_appLoadView
+        LOCATE AFTER ALL
+        INSERT {
+            XoviMessageBroker {
+                listeningFor: ["rmwebOpen"]
+                function onSignalReceived(signal, message) {
+                    const url = String(message).trim();
+                    const start = url.toLowerCase();
+                    if (start.indexOf("http:") !== 0 && start.indexOf("https:") !== 0) return "refused";
+                    AppLoadLauncher.launchApplication("rmweb-link", [url], {}, false);
+                    return "ok";
+                }
+            }
+        }
+    END TRAVERSE
+END AFFECT

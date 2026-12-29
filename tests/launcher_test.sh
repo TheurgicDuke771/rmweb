@@ -127,4 +127,15 @@ entry 'file:///etc/passwd'; nowant "passwd"; want "arg=<$R/rmweb>"
 entry '--user'; nowant "arg=<--user>"
 entry; want "arg=<$R/rmweb>"; nowant "arg=<>"
 
+echo "case 15: with rmweb open, the AppLoad entry only passes the address on"
+setup; mkdir "$R/.lock"; echo $$ > "$R/.lock/pid"
+make_stub systemd-run 'echo "started" >> "'"$STUBLOG"'"'
+handover() { : > "$STUBLOG"; PATH="$STUBS:$PATH" RMWEB_ROOT="$R" RMWEB_HANDOVER=1 sh "$ROOT_REPO/device/appload-entry.sh" "$@"; }
+handover 'https://example.com/?a=$(touch x)'
+[ "$(cat "$R/.lock/open" 2>/dev/null)" = 'https://example.com/?a=$(touch x)' ] || { echo "  FAIL: address not passed on"; fails=$((fails+1)); }
+nowant "started"; rm -f "$R/.lock/open"
+handover 'file:///etc/passwd'; [ ! -e "$R/.lock/open" ] || { echo "  FAIL: file address passed on"; fails=$((fails+1)); }
+rm -rf "$R/.lock"; handover 'https://example.com/'; nowant "started"
+[ ! -e "$R/.lock" ] || { echo "  FAIL: wrote without a running rmweb"; fails=$((fails+1)); }
+
 if [ "$fails" = 0 ]; then echo "launcher_test: OK"; else echo "launcher_test: $fails FAIL"; exit 1; fi

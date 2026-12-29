@@ -113,6 +113,8 @@ fi
 # AppLoad window: Qt only paints into the window's shared memory, never onto the panel.
 [ -n "${QTFB_KEY:-}" ] && export QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software
 
+export RMWEB_OPEN_FILE="$LOCK/open"   # links tapped elsewhere while we run (appload-entry.sh)
+
 rotate_log   # the app's own append below is the main growth source
 log "launch rmweb-wpeqt $*"
 "$R/bin/rmweb-wpeqt" "$@" >> "$LOG" 2>&1 &

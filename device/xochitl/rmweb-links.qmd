@@ -1,7 +1,7 @@
 ; Open web links tapped in a PDF (xochitl's own reader) in rmweb.
 ; xochitl leaves web links out when it reads a page: only links to other pages work. So on a tap that hit no
 ; page link, ask bin/pdf-link whether the PDF has a web link there.
-; Goes to /home/root/xovi/exthome/qt-resource-rebuilder/. Needs AppLoad and qt-command-executor.
+; Goes to /home/root/xovi/exthome/qt-resource-rebuilder/. Needs rmweb-open.qmd, AppLoad and qt-command-executor.
 ; Checked against OS 3.29.1.0.
 ; Note: no two slashes in a row inside strings or patterns below, qmldiff takes them for a comment.
 AFFECT /qml/device/view/documentview/SceneViewGestures.qml
@@ -15,7 +15,7 @@ AFFECT /qml/device/view/documentview/SceneViewGestures.qml
                 command: "/home/root/rmweb/bin/pdf-link"
                 onStdOutAvailable: (output) => {
                     const url = String(output).trim();
-                    if (url) AppLoadLauncher.launchApplication("external::rmweb", [url], {}, false);
+                    if (url) AppLoadLauncher.launchApplication("rmweb-link", [url], {}, false);
                 }
             }
             Connections {
